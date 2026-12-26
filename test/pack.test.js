@@ -201,6 +201,7 @@ async function writeBuiltPlatform(directory, platform, { exclusive = false } = {
 function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = true, dmg = Buffer.from("upstream dmg"), networkFailures = {} } = {}) {
   const calls = [];
   const bodies = {};
+  const timeouts = {};
   let lists = 0;
   const drop = async (operation, detail, interrupted) => {
     if (!(networkFailures[operation] > 0)) return false;
@@ -209,9 +210,15 @@ function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = tr
     throw Object.assign(new Error("gh failed with exit code 1."), { stdout: "", stderr: `${detail}\n` });
   };
   const TIMEOUT = 'net/http: TLS handshake timeout';
-  const run = async (command, args) => {
+  const run = async (command, args, init = {}) => {
     assert.equal(command, "gh");
     calls.push(args);
+    if (init.timeoutMs) timeouts[`${args[0]} ${args[1]}`] = init.timeoutMs;
+    // downloadTimeouts 让指定的 gh 下载超过进程超时
+    if (networkFailures.downloadTimeout && args.length > 1 && args[1] === "download" && networkFailures.downloadTimeout > 0) {
+      networkFailures.downloadTimeout -= 1;
+      throw new Error(`gh exceeded the ${init.timeoutMs}-ms timeout.`);
+    }
     if (args[0] === "auth" && args[1] === "token") {
       if (available) return { stdout: "ghp_fake_login_token\n", stderr: "" };
       throw Object.assign(new Error("Could not start gh: spawn gh ENOENT"), { stdout: "", stderr: "" });
@@ -278,7 +285,7 @@ function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = tr
   };
   const deletions = () => calls.filter((args) => args[2] === "DELETE").map((args) => args[3]);
   const downloads = () => calls.filter((args) => args[0] === "run" && args[1] === "download").map((args) => args[args.indexOf("--name") + 1]);
-  return { run, calls, bodies, deletions, downloads };
+  return { run, calls, bodies, deletions, downloads, timeouts };
 }
 
 const SUCCESSFUL_JOBS = [{ name: "Build windows-x64", conclusion: "success" }, { name: "Build linux-x64", conclusion: "success" }];
@@ -355,7 +362,19 @@ test("pack builds missing platforms in a fork, reuses upstream installers, and w
   assert.ok(github.requests.length > 0);
   assert.ok(github.authorizations.every((header) => header === "Bearer ghp_fake_login_token"), "analysis requests use the GitHub CLI login");
   assert.equal(gh.calls.filter((args) => args[0] === "auth" && args[1] === "token").length, 1);
+  // 下载受 INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS 控制，而不是进程的默认超时
+  assert.deepEqual(gh.timeouts, { "release download": 60_000, "run download": 60_000 });
   assert.match(formatPackPlan(result.plan), /macos-universal\s+release\s+widget\.dmg/);
+}));
+
+test("a download that exceeds the download timeout explains how to raise it and is not retried", async () => withScratch(async (directory) => {
+  const { gh, options } = harness({ networkFailures: { downloadTimeout: 1 } });
+  await assert.rejects(
+    () => packRepository("https://github.com/acme/widget", { ...options, targets: ["windows-x64", "linux-x64"], outputDir: join(directory, "bundle") }),
+    /Downloading installermarker-pack-windows-x64 did not finish within 60000ms on this network\. Raise INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS.*HTTPS_PROXY/
+  );
+  assert.deepEqual(gh.downloads(), ["installermarker-pack-windows-x64"]);
+  assert.equal(gh.deletions().length, 1, "the temporary branch is still removed");
 }));
 
 test("an explicit --token is used as-is and the GitHub CLI login is not read", async () => withScratch(async (directory) => {

@@ -264,7 +264,19 @@ function lastLines(text, count = 12, width = 300) {
   return lines.length ? `\n--- last log lines ---\n${lines.join("\n")}` : "";
 }
 
-async function collectBuilds({ fork, runId, targets, destination, run, sleep, progress }) {
+// 产物动辄上百 MB：慢速网络上 gh 可能超过进程超时，这时说明是哪一步、该如何调整，而不是只报一个进程超时
+async function download(args, label, { run, downloadTimeoutMs }) {
+  try {
+    await ghText(args, { run, timeoutMs: downloadTimeoutMs });
+  } catch (error) {
+    if (/exceeded the \d+-ms timeout/.test(error.message)) {
+      throw new Error(`Downloading ${label} did not finish within ${downloadTimeoutMs}ms on this network. Raise INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS, or set HTTPS_PROXY if this network reaches GitHub through a proxy (the GitHub CLI honors it).`);
+    }
+    throw error;
+  }
+}
+
+async function collectBuilds({ fork, runId, targets, destination, run, sleep, progress, downloadTimeoutMs }) {
   const runUrl = `https://github.com/${fork}/actions/runs/${runId}`;
   const { jobs } = await withRetry(() => ghJson(["run", "view", String(runId), "--repo", fork, "--json", "jobs"], { run }), { sleep });
   const failed = targets.filter((target) => jobs.find((job) => job.name === packJobName(target.platform))?.conclusion !== "success");
@@ -283,7 +295,7 @@ async function collectBuilds({ fork, runId, targets, destination, run, sleep, pr
     // gh 不会覆盖已有文件，所以每次重试都从空目录开始
     await withRetry(async () => {
       await rm(directory, { recursive: true, force: true });
-      await ghText(["run", "download", String(runId), "--repo", fork, "--name", packArtifactName(target.platform), "--dir", directory], { run });
+      await download(["run", "download", String(runId), "--repo", fork, "--name", packArtifactName(target.platform), "--dir", directory], packArtifactName(target.platform), { run, downloadTimeoutMs });
     }, { sleep });
   }
 }
@@ -310,7 +322,7 @@ async function ghLoginToken(run) {
 
 // 通过 gh 下载上游安装包：gh 会读取 HTTPS_PROXY，也能访问需要登录的私有仓库，而 Node 22 及更早版本的
 // 内置 fetch 不支持代理。下载之后同样校验大小和 SHA-256，所以安全边界与内置下载完全一致。
-async function downloadWithGh({ repository, tag, asset, platform, directory, run, sleep }) {
+async function downloadWithGh({ repository, tag, asset, platform, directory, run, sleep, downloadTimeoutMs }) {
   const staging = await mkdtemp(join(tmpdir(), "installermarker-pack-download-"));
   try {
     // --pattern 按 glob 匹配资产名；调用 gh 的封装会在失败时带上 gh 自己的报错说明。
@@ -318,7 +330,7 @@ async function downloadWithGh({ repository, tag, asset, platform, directory, run
     await withRetry(async () => {
       await rm(staging, { recursive: true, force: true });
       await mkdir(staging, { recursive: true });
-      await ghText(["release", "download", tag, "--repo", repository, "--pattern", asset.name, "--dir", staging], { run });
+      await download(["release", "download", tag, "--repo", repository, "--pattern", asset.name, "--dir", staging], asset.name, { run, downloadTimeoutMs });
     }, { sleep });
     const downloaded = join(staging, asset.name);
     const metadata = await lstat(downloaded);
@@ -336,7 +348,7 @@ async function downloadWithGh({ repository, tag, asset, platform, directory, run
 }
 
 async function runRemoteBuild(context) {
-  const { report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings, progress } = context;
+  const { report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings, progress, downloadTimeoutMs } = context;
   const forkName = await resolveFork(report.source.url, fork, run, sleep);
   await ensureForkReady(forkName, run, sleep);
   progress(`Building in fork ${forkName}`);
@@ -345,7 +357,7 @@ async function runRemoteBuild(context) {
   try {
     const head = await pushWorkflow({ fork: forkName, baseTree: report.source.treeSha, parent: report.source.commitSha, workflow: plan.build.workflow, branch, run });
     const runId = await waitForRun({ ...context, fork: forkName, branch, head });
-    await collectBuilds({ fork: forkName, runId, targets: buildTargets, destination: scratch, run, sleep, progress });
+    await collectBuilds({ fork: forkName, runId, targets: buildTargets, destination: scratch, run, sleep, progress, downloadTimeoutMs });
   } finally {
     if (!keepBranch) {
       try {
@@ -410,7 +422,7 @@ export async function packRepository(url, {
   try {
     // 源码构建在 GitHub Actions 上异步进行，等待期间同时下载可复用的上游安装包
     const buildTask = buildTargets.length
-      ? runRemoteBuild({ report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings, progress, timeoutMinutes, startupGraceMs, pollMs })
+      ? runRemoteBuild({ report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings, progress, downloadTimeoutMs, timeoutMinutes, startupGraceMs, pollMs })
       : null;
     buildTask?.catch(() => {});
     const useGh = releaseTargets.length > 0 && await ghInstalled(run);
@@ -420,7 +432,7 @@ export async function packRepository(url, {
       progress(`Downloading upstream ${target.asset.name} for ${target.platform}`);
       if (useGh) {
         try {
-          const artifact = await downloadWithGh({ repository: `${owner}/${upstreamRepository}`, tag: plan.release.tag, asset: target.asset, platform: target.platform, directory, run, sleep });
+          const artifact = await downloadWithGh({ repository: `${owner}/${upstreamRepository}`, tag: plan.release.tag, asset: target.asset, platform: target.platform, directory, run, sleep, downloadTimeoutMs });
           await writeFile(join(platformDirectory, "artifacts.json"), `${JSON.stringify({ schemaVersion: 1, source: plan.source, artifacts: [artifact], skipped: [] }, null, 2)}\n`, { flag: "wx" });
         } catch (error) {
           throw new Error(/timeout|timed out|connection|dial|reset|EOF|unreachable|TLS|proxy/i.test(error.message)

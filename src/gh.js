@@ -21,9 +21,9 @@ export function isTransientNetworkError(error) {
   return /TLS handshake timeout|context deadline exceeded|i\/o timeout|connection (?:reset|refused|closed)|unexpected EOF|dial tcp|no such host|proxyconnect|Failed to connect to|Client\.Timeout|net\/http: request canceled/i.test(text);
 }
 
-async function gh(args, { run = runProcess, cwd } = {}) {
+async function gh(args, { run = runProcess, cwd, timeoutMs } = {}) {
   try {
-    return await run("gh", args, { capture: true, cwd });
+    return await run("gh", args, { capture: true, cwd, ...(timeoutMs ? { timeoutMs } : {}) });
   } catch (error) {
     if (/Could not start gh/.test(error.message)) {
       throw new Error("The GitHub CLI (gh) is required for this command. Install it from https://cli.github.com and run `gh auth login`.");
