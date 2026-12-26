@@ -297,6 +297,17 @@ async function ghInstalled(run) {
   }
 }
 
+// 分析仓库的请求默认是匿名的，每个 IP 每小时只有 60 次。已经用 GitHub CLI 登录时复用这个登录：
+// 令牌只留在进程内存里，不写入任何文件，也不会出现在输出中
+async function ghLoginToken(run) {
+  try {
+    const { stdout } = await run("gh", ["auth", "token"], { capture: true });
+    return stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 // 通过 gh 下载上游安装包：gh 会读取 HTTPS_PROXY，也能访问需要登录的私有仓库，而 Node 22 及更早版本的
 // 内置 fetch 不支持代理。下载之后同样校验大小和 SHA-256，所以安全边界与内置下载完全一致。
 async function downloadWithGh({ repository, tag, asset, platform, directory, run, sleep }) {
@@ -367,7 +378,7 @@ export async function packRepository(url, {
   pollMs = 15_000,
   startupGraceMs = 120_000
 } = {}) {
-  const report = await analyzeRepository(url, { fetch, token, timeoutMs });
+  const report = await analyzeRepository(url, { fetch, token: token ?? await ghLoginToken(run), timeoutMs });
   const plan = createPackPlan(report, { source, command, artifactDirectories, targets });
   const buildTargets = plan.targets.filter((target) => target.origin === "build");
   const releaseTargets = plan.targets.filter((target) => target.origin === "release");

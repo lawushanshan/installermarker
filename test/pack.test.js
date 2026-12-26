@@ -150,8 +150,10 @@ test("Tauri macOS builds target both architectures and collect from the target-s
 function fakeGitHub(payload) {
   const dmgUrl = "https://github.com/acme/widget/releases/download/v1.2.3/widget.dmg";
   const requests = [];
-  const fetch = async (url) => {
+  const authorizations = [];
+  const fetch = async (url, init = {}) => {
     requests.push(url);
+    authorizations.push(init.headers?.Authorization ?? null);
     if (url.endsWith("/repos/acme/widget")) return jsonResponse({ name: "widget", default_branch: "main", license: { spdx_id: "MIT" } });
     if (url.endsWith("/commits/main")) return jsonResponse({ sha: COMMIT, commit: { tree: { sha: TREE } } });
     if (url.includes(`/git/trees/${TREE}`)) return jsonResponse({ truncated: false, tree: [{ path: "package.json", type: "blob" }, { path: "package-lock.json", type: "blob" }] });
@@ -168,7 +170,7 @@ function fakeGitHub(payload) {
     }
     throw new Error(`Unexpected request: ${url}`);
   };
-  return { fetch, requests };
+  return { fetch, requests, authorizations };
 }
 
 const BUILT_NAMES = { "windows-x64": "widget-setup.exe", "linux-x64": "widget.AppImage" };
@@ -210,6 +212,10 @@ function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = tr
   const run = async (command, args) => {
     assert.equal(command, "gh");
     calls.push(args);
+    if (args[0] === "auth" && args[1] === "token") {
+      if (available) return { stdout: "ghp_fake_login_token\n", stderr: "" };
+      throw Object.assign(new Error("Could not start gh: spawn gh ENOENT"), { stdout: "", stderr: "" });
+    }
     if (args.length === 1 && args[0] === "--version") {
       if (available) return { stdout: "gh version 2.73.0\n", stderr: "" };
       throw Object.assign(new Error("Could not start gh: spawn gh ENOENT"), { stdout: "", stderr: "" });
@@ -345,7 +351,18 @@ test("pack builds missing platforms in a fork, reuses upstream installers, and w
   const download = gh.calls.find((args) => args[0] === "release" && args[1] === "download");
   assert.deepEqual(download, ["release", "download", "v1.2.3", "--repo", "acme/widget", "--pattern", "widget.dmg", "--dir", download[download.indexOf("--dir") + 1]]);
   assert.equal(github.requests.includes("https://github.com/acme/widget/releases/download/v1.2.3/widget.dmg"), false, "downloads go through the GitHub CLI when it is installed");
+  // 匿名访问 GitHub API 每个 IP 每小时只有 60 次：分析请求复用 gh 的登录，令牌只经过进程内存
+  assert.ok(github.requests.length > 0);
+  assert.ok(github.authorizations.every((header) => header === "Bearer ghp_fake_login_token"), "analysis requests use the GitHub CLI login");
+  assert.equal(gh.calls.filter((args) => args[0] === "auth" && args[1] === "token").length, 1);
   assert.match(formatPackPlan(result.plan), /macos-universal\s+release\s+widget\.dmg/);
+}));
+
+test("an explicit --token is used as-is and the GitHub CLI login is not read", async () => withScratch(async (directory) => {
+  const { github, gh, options } = harness();
+  await packRepository("https://github.com/acme/widget", { ...options, token: "ghp_explicit", outputDir: join(directory, "bundle") });
+  assert.ok(github.authorizations.every((header) => header === "Bearer ghp_explicit"));
+  assert.equal(gh.calls.some((args) => args[0] === "auth"), false);
 }));
 
 test("transient network failures while forking, polling, and downloading are retried instead of aborting the build", async () => withScratch(async (directory) => {
@@ -379,13 +396,14 @@ test("a failed build job reports the platform and log tail, and still removes th
   assert.deepEqual(await readdir(output), []);
 }));
 
-test("dry runs produce the plan and workflow without calling the GitHub CLI or writing files", async () => withScratch(async (directory) => {
+test("dry runs produce the plan and workflow without touching the account or writing files", async () => withScratch(async (directory) => {
   const output = join(directory, "bundle");
   const { gh, options } = harness();
   const { plan, warnings } = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output, dryRun: true });
   assert.match(plan.build.workflow, /name: InstallerMarker pack/);
   assert.deepEqual(warnings, []);
-  assert.equal(gh.calls.length, 0);
+  // 唯一的 gh 调用是在本机读取登录信息，供只读分析使用；不会创建 fork、推送分支或下载
+  assert.deepEqual(gh.calls, [["auth", "token"]]);
   await assert.rejects(() => readdir(output), /ENOENT/);
 }));
 
@@ -409,7 +427,7 @@ test("existing output is refused before anything is built or downloaded", async 
   await mkdir(join(output, "macos-universal"), { recursive: true });
   const { gh, options } = harness();
   await assert.rejects(() => packRepository("https://github.com/acme/widget", { ...options, outputDir: output }), /Refusing to overwrite existing output/);
-  assert.equal(gh.calls.length, 0);
+  assert.deepEqual(gh.calls, [["auth", "token"]], "nothing is forked, pushed, or downloaded");
 }));
 
 test("without the GitHub CLI, upstream installers are downloaded with the built-in downloader", async () => withScratch(async (directory) => {

@@ -72,6 +72,8 @@ Ubuntu runner 上构建 Electron Builder 项目前会先安装 `rpm` 和 `libarc
 
 构建进行期间，`pack` 会在 stderr 上报告进展：使用的 fork、workflow 运行页面的链接、每一次下载。创建 fork、等待运行、下载产物的过程中遇到瞬时网络错误会自动重试，中断的下载会从空目录重新开始。macOS runner 可能排队很久，默认等待时间是 60 分钟（`--timeout-minutes`）。
 
+`pack` 在构建前对仓库的分析，在没有传入 `--token` 时使用 GitHub CLI 的登录，共享每小时 5000 次的认证额度，而不是匿名访问每小时每 IP 60 次的额度。令牌只留在进程内存里，不会写到任何地方。
+
 安装包先从项目在 `package.json` 里配置的输出目录（`build.directories.output`）收集，再找 `dist` 和 `out`。解包后的应用目录（`*-unpacked`）会被跳过，里面的 `.exe` 是程序本体而不是安装包。
 
 **macOS 构建是 universal 的。** GitHub 的 macOS runner 是 arm64 机器，照默认配置构建只会得到 arm64-only 的安装包，却被归在 `macos-universal` 名下。所以只要能确定打包器，InstallerMarker 就显式要求 universal 构建：Electron Builder 加 `--universal`，Electron Forge 加 `--arch universal`，Tauri 加 `--target universal-apple-darwin` 并安装两个 Rust target。使用自定义 `--command` 时无法判断构建内容，收集脚本改为核对文件名：macOS 产物声明了单一架构（如 `app-1.0.0-arm64.dmg`）时构建失败，x64 目标会跳过声明了其他架构的产物（如 `win-ia32.exe`）。这只是文件名检查，不会检视二进制本身。
