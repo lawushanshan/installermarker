@@ -341,8 +341,8 @@ test("pack builds missing platforms in a fork, reuses upstream installers, and w
   const workflow = Buffer.from(gh.bodies.blob.content, "base64").toString("utf8");
   assert.match(workflow, /name: InstallerMarker pack/);
   assert.match(workflow, /command: npm ci && npm run dist -- --publish never$/m);
-  // electron-builder 打 rpm 需要 Ubuntu 镜像默认没有的工具
-  assert.match(workflow, /name: Install Linux packaging prerequisites\n\s+if: matrix\.target == 'linux-x64'\n\s+run: \|-\n\s+sudo apt-get update\n\s+sudo apt-get install --yes rpm libarchive-tools/);
+  // 打 rpm 需要 rpmbuild；runner 镜像通常自带，缺失时才安装
+  assert.match(workflow, /name: Install Linux packaging prerequisites\n\s+if: matrix\.target == 'linux-x64'\n\s+run: \|-\n\s+if ! command -v rpmbuild > \/dev\/null; then\n\s+sudo apt-get update\n\s+sudo apt-get install --yes rpm\n\s+fi/);
   assert.match(workflow, /run: \$\{\{ matrix\.command \}\}/);
   assert.match(workflow, /contents: read/);
   assert.doesNotMatch(workflow, /secrets\./);

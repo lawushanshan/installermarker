@@ -10,10 +10,12 @@ const ACTIONS = {
   setupNode: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
   uploadArtifact: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
 };
+// Linux 固定在 24.04：rpm 4.20 起 buildroot 改为按包名动态生成，命令行上的 --define buildroot 被忽略，
+// Electron Builder 自带的 fpm 因此找不到待打包的文件；26.04 的 rpm 6 必然触发。更老的 glibc 对产物可移植性也有利
 const RUNNERS = {
   "windows-x64": "windows-latest",
   "macos-universal": "macos-latest",
-  "linux-x64": "ubuntu-latest"
+  "linux-x64": "ubuntu-24.04"
 };
 export const PACK_WORKFLOW_FILE = ".github/workflows/installermarker-pack.yml";
 export const PACK_BRANCH_PREFIX = "installermarker-pack-";
@@ -39,11 +41,11 @@ export function createPackWorkflow({ targets, build, source, startedAt }) {
     steps.push({ uses: ACTIONS.setupNode, with: { "node-version": "22", ...(build.nodeCache ? { cache: build.nodeCache } : {}) } });
   }
   if (build.packager === "electron-builder") {
-    // rpm 等格式依赖 Ubuntu 镜像默认没有的打包工具
+    // 打 .rpm 包需要 rpmbuild；runner 镜像通常自带，缺失时才安装
     steps.push({
       name: "Install Linux packaging prerequisites",
       if: "matrix.target == 'linux-x64'",
-      run: "sudo apt-get update\nsudo apt-get install --yes rpm libarchive-tools"
+      run: "if ! command -v rpmbuild > /dev/null; then\n  sudo apt-get update\n  sudo apt-get install --yes rpm\nfi"
     });
   }
   if (build.tauri) {

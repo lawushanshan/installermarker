@@ -52,7 +52,8 @@ test("pack workflow runs a read-only matrix on native runners with pinned action
   assert.deepEqual(parsed.permissions, { contents: "read" });
   assert.deepEqual(parsed.jobs.build.strategy.matrix.include, [
     { target: "windows-x64", os: "windows-latest", command: "npm ci && npm run dist", directories: "dist,out" },
-    { target: "linux-x64", os: "ubuntu-latest", command: "npm ci && npm run dist", directories: "dist,out" }
+    // Linux 固定在 24.04：更新的镜像带 rpm 4.20+，Electron Builder 自带的 fpm 无法在那里打 rpm
+    { target: "linux-x64", os: "ubuntu-24.04", command: "npm ci && npm run dist", directories: "dist,out" }
   ]);
   const uses = parsed.jobs.build.steps.filter((step) => step.uses).map((step) => step.uses);
   assert.deepEqual(uses.map((reference) => reference.split("@")[0]), ["actions/checkout", "actions/setup-node", "actions/upload-artifact"]);
@@ -101,11 +102,11 @@ test("the macOS matrix entry carries its own universal command, directories, and
   assert.ok(parsed.jobs.build.steps.indexOf(rust) < parsed.jobs.build.steps.findIndex((step) => step.name === "Build"), "Rust targets are installed before the build");
 });
 
-test("electron-builder builds install the Linux packaging tools; other builders do not", () => {
+test("electron-builder builds make sure rpmbuild exists; other builders get no such step", () => {
   const prerequisites = (overrides) => stepsFor(["linux-x64"], build({ directory: "", ...overrides })).find((step) => step.name === "Install Linux packaging prerequisites");
   const step = prerequisites({ packager: "electron-builder" });
   assert.equal(step.if, "matrix.target == 'linux-x64'");
-  assert.match(step.run, /apt-get install --yes rpm libarchive-tools/);
+  assert.match(step.run, /if ! command -v rpmbuild > \/dev\/null; then\n\s+sudo apt-get update\n\s+sudo apt-get install --yes rpm\nfi/);
   assert.equal(prerequisites({ packager: "electron-forge" }), undefined);
   assert.equal(prerequisites({}), undefined);
 });

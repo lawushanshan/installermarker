@@ -66,7 +66,7 @@ The workflow runs the target project's own packaging command. That command execu
 
 Helper scripts are never chosen as the build command: `electron-builder install-app-deps` in a `postinstall` script does not count, because it does not build installers. Scripts that publish somewhere else (`--publish always`, `--publish=onTagOrDraft`) are skipped as well. For a script that calls Electron Builder directly, `--publish never` is appended, because inside CI Electron Builder otherwise tries to publish to an existing draft release and fails without a token.
 
-On the Ubuntu runner, Electron Builder builds install `rpm` and `libarchive-tools` first, because GitHub's image ships without the tools that `.rpm` packages need.
+Linux builds run on the `ubuntu-24.04` runner instead of `ubuntu-latest`. From rpm 4.20 on, `rpmbuild` derives the build root from the package name and ignores the one that Electron Builder's bundled fpm passes on the command line, so `.rpm` builds fail on newer images. The older image also links native modules against an older glibc, which keeps AppImages runnable on more distributions. When the image lacks `rpmbuild`, Electron Builder builds install it first.
 
 While a build runs, `pack` reports progress on stderr: the fork it uses, the workflow run's URL, and each download. Transient network failures while forking, waiting for the run, or downloading artifacts are retried; a download that breaks off is restarted from an empty directory. macOS runners can stay queued for many minutes, so the default wait is 60 minutes (`--timeout-minutes`).
 

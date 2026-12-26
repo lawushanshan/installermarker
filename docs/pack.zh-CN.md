@@ -68,7 +68,7 @@ workflow 执行的是目标项目自己的打包命令。这条命令会执行�
 
 辅助脚本不会被选作构建命令：例如 `postinstall` 里的 `electron-builder install-app-deps`，因为它不产出安装包。要求发布到别处的脚本（`--publish always`、`--publish=onTagOrDraft`）同样会被跳过。对于直接调用 Electron Builder 的脚本，会追加 `--publish never`：在 CI 环境里 electron-builder 默认会尝试把产物发布到已有的草稿 Release，没有令牌时整个构建以失败告终。
 
-Ubuntu runner 上构建 Electron Builder 项目前会先安装 `rpm` 和 `libarchive-tools`，GitHub 的镜像里没有打 `.rpm` 包所需的工具。
+Linux 构建使用 `ubuntu-24.04` runner，而不是 `ubuntu-latest`。rpm 4.20 起，`rpmbuild` 会按包名动态生成 build root，不再采用 Electron Builder 自带 fpm 在命令行上传入的那个，因此在新镜像上打 `.rpm` 包会失败。较旧的镜像还会让原生模块链接到更老的 glibc，AppImage 能在更多发行版上运行。镜像里缺少 `rpmbuild` 时，Electron Builder 项目会先安装它。
 
 构建进行期间，`pack` 会在 stderr 上报告进展：使用的 fork、workflow 运行页面的链接、每一次下载。创建 fork、等待运行、下载产物的过程中遇到瞬时网络错误会自动重试，中断的下载会从空目录重新开始。macOS runner 可能排队很久，默认等待时间是 60 分钟（`--timeout-minutes`）。
 
