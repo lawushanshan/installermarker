@@ -16,7 +16,7 @@ npm run pack:dry-run
 
 修改配方格式时，必须同步更新 `schema/installermarker.schema.json` 并增加兼容性测试。已有 schema 版本必须保持可读，或者提供明确的迁移路径。
 
-`src/pack-collect.cjs` 是 `src/build.js` 中产物收集规则的独立副本，因为构建 runner 上不安装 InstallerMarker。规则变化时两处都要改。
+`src/pack-collect.cjs` 是 `src/build.js` 中产物收集规则的独立副本，因为构建 runner 上不安装 InstallerMarker。它额外包含远程 macOS 构建所依赖的检查：文件名里的架构标记，以及必须跳过的 `*-unpacked` 目录。规则变化时两处都要改。
 
 `publish` 是唯一具有外部副作用的命令。请保持它必须带 `--yes`、默认只创建草稿，并在任何内容公开之前用本地 SHA-256 校验上传结果。
 

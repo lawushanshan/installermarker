@@ -60,9 +60,15 @@ The workflow runs the target project's own packaging command. That command execu
 
 | Project | Command |
 |---|---|
-| Electron with Electron Builder or Electron Forge | the project's own script that invokes the packager; otherwise `npx electron-builder --publish never` or `npx electron-forge make` |
+| Electron with Electron Builder or Electron Forge | the project's own script whose last command is the packager's build step (`electron-builder [build]` or `electron-forge make`); otherwise `npx electron-builder --publish never` or `npx electron-forge make` |
 | Tauri | `npm run tauri -- build`, with the Linux WebKit prerequisites installed on the Ubuntu runner |
 | Anything else | whatever you pass with `--command`, plus `--artifact-dir` if the output directory is not detected |
+
+Helper scripts are never chosen as the build command: `electron-builder install-app-deps` in a `postinstall` script does not count, because it does not build installers.
+
+Installers are collected from the output directory the project configures in `package.json` (`build.directories.output`), then from `dist` and `out`. Unpacked application directories (`*-unpacked`) are skipped, because the `.exe` files inside them are the application itself.
+
+**macOS builds are universal.** GitHub's macOS runners are arm64 machines, so a plain build would put arm64-only installers under the `macos-universal` name. InstallerMarker therefore asks for a universal build whenever it knows the packager: `--universal` for Electron Builder, `--arch universal` for Electron Forge, and `--target universal-apple-darwin` plus both Rust targets for Tauri. With a custom `--command` it cannot tell what gets built, so the collector checks file names instead: a macOS build fails when its installers declare a single architecture (`app-1.0.0-arm64.dmg`), and the x64 targets skip installers that declare another architecture (`win-ia32.exe`). This is a file-name check; the binaries are not inspected.
 
 Go, Rust, and Python projects therefore still need an explicit `--command`. One-command adapters for them are planned.
 
@@ -88,4 +94,4 @@ Node.js 22 and earlier ship a built-in `fetch` that ignores proxy settings. When
 
 ## Not covered yet
 
-`pack` does not sign or notarize installers, and `publish` only targets GitHub Releases. Winget, Homebrew, and Linux package repositories, plus isolated smoke tests, remain on the roadmap.
+`pack` does not sign or notarize installers, and `publish` only targets GitHub Releases. The architecture checks above apply to `pack` only: the local `package` and `build` commands record whatever the host built without checking it. Winget, Homebrew, and Linux package repositories, plus isolated smoke tests, remain on the roadmap.

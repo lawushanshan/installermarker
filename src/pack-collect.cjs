@@ -14,6 +14,12 @@ const EXTENSIONS = {
   "linux-x64": /\.(appimage|deb|rpm)$/i
 };
 const SBOM_FILENAME = /(?:^|[._-])(?:sbom|bom|cyclonedx|cdx|spdx)(?:[._-]|\.|$)|\.spdx(?:\.(?:json|ya?ml))?$/i;
+// 目标平台名带有架构含义。文件名里写明了架构、且与目标不符的产物不能收进来：
+// x64 目标沿用 src/detect.js 的兼容规则；macos-universal 要求 universal，否则 arm64 runner 上
+// 按默认配置构建出的 arm64-only 安装包会被贴上 universal 的标签
+const X64 = /(?:^|[._+-])(?:x86[-_]64|x64|amd64)(?:[._+-]|$)/i;
+const ARM64 = /(?:^|[._+-])(?:arm64|aarch64)(?:[._+-]|$)/i;
+const NOT_X64 = /(?:^|[._+-])(?:ia32|i[3-6]86|x86(?![-_]64)|armv\d+|riscv64|ppc64le|loongarch64|s390x)(?:[._+-]|$)/i;
 const STRATEGIES = new Set(["electron", "tauri", "go-native", "rust-native", "python-native", "custom"]);
 const MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024;
 const MAX_SBOM_BYTES = 20 * 1024 * 1024;
@@ -23,6 +29,20 @@ function required(name) {
   const value = process.env[name];
   if (!value) throw new Error(`${name} is required.`);
   return value;
+}
+
+function declaredArchitecture(name) {
+  if (X64.test(name)) return ARM64.test(name) ? "universal" : "x64";
+  if (ARM64.test(name)) return "arm64";
+  return NOT_X64.test(name) ? "other" : null;
+}
+
+// 返回 null 表示可以收录；否则返回不能收录的原因
+function architectureProblem(name, platform) {
+  const declared = declaredArchitecture(name);
+  if (!declared) return null;
+  if (platform === "macos-universal") return declared === "universal" ? null : `${declared}-only`;
+  return declared === "x64" || declared === "universal" || !platform.endsWith("-x64") ? null : declared;
 }
 
 async function walk(root, files) {
@@ -35,6 +55,8 @@ async function walk(root, files) {
   }
   if (metadata.isSymbolicLink()) throw new Error(`Artifact directory must not be a symbolic link: ${root}`);
   if (!metadata.isDirectory()) return;
+  // electron-builder 把解包后的应用放在 *-unpacked 目录里，其中的 .exe 是程序本体而不是安装包
+  if (/-unpacked$/i.test(basename(root))) return;
   for (const entry of await readdir(root, { withFileTypes: true })) {
     const path = join(root, entry.name);
     if (entry.isSymbolicLink()) continue;
@@ -76,8 +98,22 @@ async function main() {
   const workspace = process.cwd();
   const files = [];
   for (const directory of directories) await walk(join(workspace, directory), files);
-  const installers = files.filter((file) => EXTENSIONS[platform].test(file));
-  if (!installers.length) throw new Error(`No ${platform} installer was found in: ${directories.join(", ")}.`);
+  const found = files.filter((file) => EXTENSIONS[platform].test(file));
+  if (!found.length) throw new Error(`No ${platform} installer was found in: ${directories.join(", ")}.`);
+  const installers = [];
+  const skipped = [];
+  for (const file of found) {
+    const problem = architectureProblem(basename(file), platform);
+    if (problem) skipped.push(`${basename(file)} (${problem})`);
+    else installers.push(file);
+  }
+  if (!installers.length) {
+    const list = skipped.join(", ");
+    throw new Error(platform === "macos-universal"
+      ? `The macOS build is not universal: ${list}. Build a universal binary (Electron Builder: --universal; Tauri: --target universal-apple-darwin) or pass --command that produces one.`
+      : `No ${platform} installer was built: ${list} declare another architecture.`);
+  }
+  for (const item of skipped) console.error(`installermarker collect: skipping ${item}; the target is ${platform}.`);
   const documents = files.filter((file) => SBOM_FILENAME.test(basename(file)));
 
   await mkdir(outputDirectory, { recursive: true });

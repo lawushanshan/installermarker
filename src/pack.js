@@ -67,6 +67,7 @@ function createBuildSpec(project, { command, artifactDirectories, lockfiles }) {
     command: buildCommand,
     artifactDirectories: directories,
     ...(directory ? { directory } : {}),
+    ...macBuildSpec(project, buildCommand, directories, command),
     needsNode: NODE_PROJECTS.has(project.kind) || /\b(?:npm|npx|yarn|pnpm|node)\b/.test(buildCommand),
     nodeCache: hasLockfile("package-lock.json") || hasLockfile("npm-shrinkwrap.json")
       ? "npm"
@@ -77,6 +78,27 @@ function createBuildSpec(project, { command, artifactDirectories, lockfiles }) {
           : null,
     tauri: project.kind === "tauri"
   };
+}
+
+// macOS 目标名为 universal，而 GitHub 的 macOS runner 是 arm64：照默认配置构建只会得到 arm64 产物。
+// 能确定打包器时显式要求 universal 构建；自定义命令无法判断，交给收集脚本按文件名核对架构
+function macBuildSpec(project, buildCommand, directories, userCommand) {
+  if (userCommand) return {};
+  if (project.kind === "tauri") {
+    // --target 会把产物移到按三元组命名的目录下
+    const bundle = `${project.directory ? `${project.directory}/` : ""}src-tauri/target/universal-apple-darwin/release/bundle`;
+    return {
+      macCommand: `${buildCommand} --target universal-apple-darwin`,
+      macArtifactDirectories: [...new Set([bundle, ...directories])]
+    };
+  }
+  if (project.kind !== "electron") return {};
+  if (buildCommand === "npm ci && npx electron-builder --publish never") return { macCommand: `${buildCommand} --universal` };
+  if (buildCommand === "npm ci && npx electron-forge make") return { macCommand: `${buildCommand} --arch universal` };
+  if (project.directPackagerScript && buildCommand === project.suggestedBuildCommand) {
+    return { macCommand: `${buildCommand} -- ${project.suggestedPackager === "electron-forge" ? "--arch universal" : "--universal"}` };
+  }
+  return {};
 }
 
 // 为每个目标平台决定来源：上游 Release 里带 digest 的安装包优先，其余交给源码构建
@@ -391,9 +413,12 @@ export function formatPackPlan(plan, format = "text") {
     `Application: ${plan.application.name} ${plan.application.version}${plan.release ? ` (upstream release ${plan.release.tag})` : ""}`
   ];
   for (const target of plan.targets) {
-    lines.push(target.origin === "release"
-      ? `  ${target.platform.padEnd(16)} release   ${target.asset.name}`
-      : `  ${target.platform.padEnd(16)} build     ${plan.build.command}${target.reason ? `  [${target.reason}]` : ""}`);
+    if (target.origin === "release") {
+      lines.push(`  ${target.platform.padEnd(16)} release   ${target.asset.name}`);
+      continue;
+    }
+    const command = target.platform === "macos-universal" ? plan.build.macCommand ?? plan.build.command : plan.build.command;
+    lines.push(`  ${target.platform.padEnd(16)} build     ${command}${target.reason ? `  [${target.reason}]` : ""}`);
   }
   if (plan.build) lines.push(`Build strategy: ${plan.build.strategy}; artifact directories: ${plan.build.artifactDirectories.join(", ")}`);
   return lines.join("\n");

@@ -62,9 +62,15 @@ workflow 执行的是目标项目自己的打包命令。这条命令会执行�
 
 | 项目 | 命令 |
 |---|---|
-| 使用 Electron Builder 或 Electron Forge 的 Electron 项目 | 项目自己的打包脚本；没有脚本时是 `npx electron-builder --publish never` 或 `npx electron-forge make` |
+| 使用 Electron Builder 或 Electron Forge 的 Electron 项目 | 项目自己的、最后一条命令是打包器构建步骤的脚本（`electron-builder [build]` 或 `electron-forge make`）；没有脚本时是 `npx electron-builder --publish never` 或 `npx electron-forge make` |
 | Tauri | `npm run tauri -- build`，并在 Ubuntu runner 上安装 Linux WebKit 依赖 |
 | 其他项目 | 你通过 `--command` 传入的命令；输出目录未被检测到时再加 `--artifact-dir` |
+
+辅助脚本不会被选作构建命令：例如 `postinstall` 里的 `electron-builder install-app-deps`，因为它不产出安装包。
+
+安装包先从项目在 `package.json` 里配置的输出目录（`build.directories.output`）收集，再找 `dist` 和 `out`。解包后的应用目录（`*-unpacked`）会被跳过，里面的 `.exe` 是程序本体而不是安装包。
+
+**macOS 构建是 universal 的。** GitHub 的 macOS runner 是 arm64 机器，照默认配置构建只会得到 arm64-only 的安装包，却被归在 `macos-universal` 名下。所以只要能确定打包器，InstallerMarker 就显式要求 universal 构建：Electron Builder 加 `--universal`，Electron Forge 加 `--arch universal`，Tauri 加 `--target universal-apple-darwin` 并安装两个 Rust target。使用自定义 `--command` 时无法判断构建内容，收集脚本改为核对文件名：macOS 产物声明了单一架构（如 `app-1.0.0-arm64.dmg`）时构建失败，x64 目标会跳过声明了其他架构的产物（如 `win-ia32.exe`）。这只是文件名检查，不会检视二进制本身。
 
 因此 Go、Rust、Python 项目目前仍需显式的 `--command`，一键适配器在计划中。
 
@@ -90,4 +96,4 @@ Node.js 22 及更早版本的内置 `fetch` 不支持代理。没有安装 `gh` 
 
 ## 尚未覆盖
 
-`pack` 不负责签名和公证，`publish` 目前只面向 GitHub Release。Winget、Homebrew 和 Linux 软件源，以及隔离的冒烟测试，仍在路线图上。
+`pack` 不负责签名和公证，`publish` 目前只面向 GitHub Release。上面的架构核对只作用于 `pack`：本地的 `package` 和 `build` 命令会原样记录宿主机构建出的产物，不做这项检查。Winget、Homebrew 和 Linux 软件源，以及隔离的冒烟测试，仍在路线图上。

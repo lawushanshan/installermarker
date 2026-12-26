@@ -102,6 +102,44 @@ test("electron-builder projects without a packaging script fall back to an expli
   assert.equal(plan.build.nodeCache, "pnpm");
 });
 
+test("the macOS target gets a universal build command whenever the packager is known", () => {
+  const base = report();
+  const project = (overrides) => report({ analysis: { ...base.analysis, project: { ...base.analysis.project, directory: "", artifactDirectories: ["dist", "out"], ...overrides } } });
+  const mac = (overrides, options) => createPackPlan(project(overrides), { source: "build", targets: ["macos-universal"], ...options }).build;
+
+  // 项目脚本以打包器结尾：参数追加到脚本后面
+  let build = mac({ suggestedBuildCommand: "npm ci && npm run build", directPackagerScript: true });
+  assert.equal(build.command, "npm ci && npm run build");
+  assert.equal(build.macCommand, "npm ci && npm run build -- --universal");
+  build = mac({ suggestedPackager: "electron-forge", suggestedBuildCommand: "npm ci && npm run make", directPackagerScript: true });
+  assert.equal(build.macCommand, "npm ci && npm run make -- --arch universal");
+  // 没有脚本时用 InstallerMarker 自己的打包命令
+  build = mac({ suggestedBuildCommand: null });
+  assert.equal(build.macCommand, "npm ci && npx electron-builder --publish never --universal");
+  assert.equal(build.macArtifactDirectories, undefined);
+  // 脚本内容无法判断时不追加参数，交给收集脚本按文件名核对
+  build = mac({ suggestedBuildCommand: "npm ci && npm run dist" });
+  assert.equal(build.macCommand, undefined);
+  // 用户给出的命令原样执行
+  build = createPackPlan(project({ kind: "unknown", strategy: "manual" }), { source: "build", command: "./build.sh", targets: ["macos-universal"] }).build;
+  assert.equal(build.command, "./build.sh");
+  assert.equal(build.macCommand, undefined);
+
+  const text = formatPackPlan(createPackPlan(project({ suggestedBuildCommand: "npm ci && npm run build", directPackagerScript: true }), { source: "build", targets: ["macos-universal", "windows-x64"] }));
+  assert.match(text, /macos-universal\s+build\s+npm ci && npm run build -- --universal/);
+  assert.match(text, /windows-x64\s+build\s+npm ci && npm run build\s+\[/);
+});
+
+test("Tauri macOS builds target both architectures and collect from the target-specific bundle directory", () => {
+  const base = report({ analysis: { project: { kind: "tauri", strategy: "tauri", directory: "apps/desktop", artifactDirectories: ["apps/desktop/src-tauri/target/release/bundle"], suggestedPackager: "tauri-cli", suggestedBuildCommand: "npm ci && cd apps/desktop && npm run tauri -- build" }, dependencies: { lockfiles: [] }, latestRelease: null } });
+  const { build } = createPackPlan(base, { targets: ["macos-universal", "linux-x64"] });
+  assert.equal(build.command, "npm ci && cd apps/desktop && npm run tauri -- build");
+  assert.equal(build.macCommand, "npm ci && cd apps/desktop && npm run tauri -- build --target universal-apple-darwin");
+  assert.deepEqual(build.macArtifactDirectories, ["apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle", "apps/desktop/src-tauri/target/release/bundle"]);
+  assert.deepEqual(build.artifactDirectories, ["apps/desktop/src-tauri/target/release/bundle"]);
+  assert.equal(build.tauri, true);
+});
+
 // 假的 GitHub API：根 package.json 声明 electron，最新 Release 只有一个带 digest 的 macOS 安装包
 function fakeGitHub(payload) {
   const dmgUrl = "https://github.com/acme/widget/releases/download/v1.2.3/widget.dmg";
@@ -248,7 +286,8 @@ test("pack builds missing platforms in a fork, reuses upstream installers, and w
   assert.equal(gh.bodies.tree.tree[0].path, ".github/workflows/installermarker-pack.yml");
   const workflow = Buffer.from(gh.bodies.blob.content, "base64").toString("utf8");
   assert.match(workflow, /name: InstallerMarker pack/);
-  assert.match(workflow, /run: npm ci && npm run dist/);
+  assert.match(workflow, /command: npm ci && npm run dist$/m);
+  assert.match(workflow, /run: \$\{\{ matrix\.command \}\}/);
   assert.match(workflow, /contents: read/);
   assert.doesNotMatch(workflow, /secrets\./);
   assert.deepEqual(gh.deletions(), [`repos/alice/widget/git/refs/heads/${branch}`]);

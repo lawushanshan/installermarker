@@ -7,9 +7,9 @@ const DESKTOP_DIRECTORY = /(?:^|[._-])(?:apps?|desktop|client|electron|tauri|gui
 
 function isCompatibleArchitecture(name, targetId) {
   if (!targetId.endsWith("-x64")) return true;
-  if (/(?:x86_64|x64|amd64)/i.test(name)) return true;
+  if (/(?:x86[-_]64|x64|amd64)/i.test(name)) return true;
   if (/(?:arm64|aarch64|armv\d*)/i.test(name)) return false;
-  return !/(?:^|[._-])(?:386|i[3-6]86|x86)(?:[._-]|$)/i.test(name);
+  return !/(?:^|[._-])(?:386|i[3-6]86|x86(?![-_]64))(?:[._-]|$)/i.test(name);
 }
 
 function architectureScore(name, targetId) {
@@ -26,10 +26,6 @@ function packagingScore(name) {
   return /(?:^|[._-])(?:setup|install(?:er)?)(?:[._-]|$)/i.test(name) ? 20 : 0;
 }
 
-function packagingScript(scripts, pattern) {
-  return Object.entries(scripts).find(([, command]) => typeof command === "string" && pattern.test(command))?.[0] ?? null;
-}
-
 function within(directory, path) {
   return directory ? `${directory}/${path}` : path;
 }
@@ -38,15 +34,32 @@ function changeDirectory(directory) {
   return directory ? `cd ${directory} && ` : "";
 }
 
+// 脚本最后一条命令是否是打包器的“构建”调用，是的话才能作为构建脚本、也才能安全地在末尾追加参数（例如 --universal）。
+// electron-builder 不带子命令时默认就是 build，但 install-app-deps 之类的子命令不产出安装包；electron-forge 必须是 make
+function isPackagerBuild(command, packager) {
+  if (typeof command !== "string") return false;
+  const last = command.split(/&&|\|\||[;|]/).map((part) => part.trim()).filter(Boolean).at(-1)?.replace(/^(?:npx|npm exec)\s+/, "");
+  const [name, ...args] = last?.split(/\s+/) ?? [];
+  if (packager === "electron-builder") return name === "electron-builder" && (args.length === 0 || args[0] === "build" || args[0].startsWith("-"));
+  return packager === "electron-forge" && name === "electron-forge" && args[0] === "make";
+}
+
+// 项目自己配置的 electron-builder 输出目录；只接受仓库内的相对路径
+function configuredOutput(manifest, directory) {
+  const output = manifest.build?.directories?.output;
+  if (typeof output !== "string") return null;
+  const path = output.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!path || /^(?:\/|~\/)/.test(path) || path.split("/").some((segment) => segment === "..")) return null;
+  return within(directory, path);
+}
+
 function suggestedNpmBuildCommand(manifest, suggestedPackager, directory = "") {
   const scripts = manifest.scripts ?? {};
-  const packagerScript = suggestedPackager === "electron-builder"
-    ? packagingScript(scripts, /(?:^|\s)electron-builder(?:\s|$)/)
-    : suggestedPackager === "electron-forge"
-      ? packagingScript(scripts, /(?:^|\s)electron-forge(?:\s|$)/)
-      : null;
+  const packagerScript = suggestedPackager
+    ? Object.entries(scripts).find(([, command]) => isPackagerBuild(command, suggestedPackager))?.[0] ?? null
+    : null;
   const script = packagerScript ?? ["dist", "make", "package", "build"].find((name) => scripts[name]);
-  return script ? `npm ci && ${changeDirectory(directory)}npm run ${script}` : null;
+  return { command: script ? `npm ci && ${changeDirectory(directory)}npm run ${script}` : null, directPackagerScript: Boolean(packagerScript) };
 }
 
 function packageJsonDetails(content, directory = "") {
@@ -64,14 +77,17 @@ function packageJsonDetails(content, directory = "") {
       ? "electron-forge"
       : null;
   if (names.includes("electron") || names.includes("electron-builder") || names.includes("@electron-forge/cli")) {
+    const build = suggestedNpmBuildCommand(manifest, suggestedPackager, directory);
     return {
       kind: "electron",
       strategy: "electron",
       evidence: directory ? `${directory}/package.json declares Electron tooling` : "package.json declares Electron tooling",
       ...(directory ? { directory } : {}),
-      artifactDirectories: ["dist", "out"].map((path) => within(directory, path)),
+      // 项目自己配置的输出目录优先，其后是 electron-builder 与 electron-forge 的默认目录
+      artifactDirectories: [...new Set([configuredOutput(manifest, directory), "dist", "out"].filter(Boolean).map((path) => within(directory, path)))],
       ...(suggestedPackager ? { suggestedPackager } : {}),
-      suggestedBuildCommand: suggestedNpmBuildCommand(manifest, suggestedPackager, directory)
+      suggestedBuildCommand: build.command,
+      ...(build.directPackagerScript ? { directPackagerScript: true } : {})
     };
   }
   return { kind: "node", strategy: "node", evidence: "package.json found" };

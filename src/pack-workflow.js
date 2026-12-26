@@ -44,8 +44,15 @@ export function createPackWorkflow({ targets, build, source, startedAt }) {
       if: "matrix.target == 'linux-x64'",
       run: "sudo apt-get update\nsudo apt-get install --yes libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev"
     });
+    // macOS 目标是 universal，需要同时具备两个 Rust target
+    steps.push({
+      name: "Install Rust targets for universal macOS builds",
+      if: "matrix.target == 'macos-universal'",
+      run: "rustup target add x86_64-apple-darwin aarch64-apple-darwin"
+    });
   }
-  steps.push({ name: "Build", ...(build.directory ? { "working-directory": build.directory } : {}), run: build.command });
+  // 每个平台用自己的命令和产物目录：macOS 要求 universal 构建，Tauri 的 --target 会改变产物位置
+  steps.push({ name: "Build", ...(build.directory ? { "working-directory": build.directory } : {}), run: "${{ matrix.command }}" });
   steps.push({
     name: "Collect installers",
     shell: "bash",
@@ -55,8 +62,8 @@ export function createPackWorkflow({ targets, build, source, startedAt }) {
       INSTALLERMARKER_SOURCE_COMMIT: source.commit,
       ...(source.license ? { INSTALLERMARKER_SOURCE_LICENSE: source.license } : {}),
       INSTALLERMARKER_STRATEGY: build.strategy,
-      INSTALLERMARKER_COMMAND: build.command,
-      INSTALLERMARKER_ARTIFACT_DIRECTORIES: build.artifactDirectories.join(","),
+      INSTALLERMARKER_COMMAND: "${{ matrix.command }}",
+      INSTALLERMARKER_ARTIFACT_DIRECTORIES: "${{ matrix.directories }}",
       INSTALLERMARKER_STARTED_AT: startedAt
     }
   });
@@ -81,7 +88,12 @@ export function createPackWorkflow({ targets, build, source, startedAt }) {
         "timeout-minutes": 60,
         strategy: {
           "fail-fast": false,
-          matrix: { include: targets.map((target) => ({ target, os: RUNNERS[target] })) }
+          matrix: { include: targets.map((target) => ({
+            target,
+            os: RUNNERS[target],
+            command: target === "macos-universal" ? build.macCommand ?? build.command : build.command,
+            directories: (target === "macos-universal" ? build.macArtifactDirectories ?? build.artifactDirectories : build.artifactDirectories).join(",")
+          })) }
         },
         steps
       }

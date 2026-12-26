@@ -19,6 +19,56 @@ test("suggests Electron packaging tools when manifests name one", () => {
   assert.equal(project.suggestedBuildCommand, "npm ci && npm run compile");
 });
 
+test("marks build scripts that end with the packager itself so arguments can be appended", () => {
+  const detect = (scripts) => detectProject([{ path: "package.json", content: JSON.stringify({ devDependencies: { electron: "^30.0.0", "electron-builder": "^24.0.0" }, scripts }) }]);
+  for (const script of ["electron-builder", "electron-builder -m", "vite build && electron-builder", "npx electron-builder --publish never", "tsc && vite build && electron-builder -m"]) {
+    const project = detect({ build: script });
+    assert.equal(project.suggestedBuildCommand, "npm ci && npm run build", script);
+    assert.equal(project.directPackagerScript, true, script);
+  }
+  for (const script of ["electron-builder && node scripts/post.js", "electron-builder | tee build.log", "vite build"]) {
+    const project = detect({ build: script });
+    assert.equal(project.suggestedBuildCommand, "npm ci && npm run build", script);
+    assert.equal(project.directPackagerScript, undefined, script);
+  }
+});
+
+test("x86-64 is an x64 spelling, not a 32-bit build", () => {
+  const targets = classifyTargets([{ name: "widget_linux_x86-64.deb" }, { name: "widget_linux_i386.deb" }], { kind: "unknown" });
+  assert.equal(targets.find((target) => target.id === "linux-x64").selectedAsset.name, "widget_linux_x86-64.deb");
+});
+
+test("packager scripts that do not build installers are never chosen as the build command", () => {
+  const detect = (manifest) => detectProject([{ path: "package.json", content: JSON.stringify({ devDependencies: { electron: "^30.0.0", ...manifest.devDependencies }, scripts: manifest.scripts }) }]);
+  // install-app-deps 是 electron-builder 的子命令，不产出安装包
+  let project = detect({ devDependencies: { "electron-builder": "^24.0.0" }, scripts: { postinstall: "electron-builder install-app-deps", build: "electron-builder" } });
+  assert.equal(project.suggestedBuildCommand, "npm ci && npm run build");
+  assert.equal(project.directPackagerScript, true);
+
+  project = detect({ devDependencies: { "electron-builder": "^24.0.0" }, scripts: { postinstall: "electron-builder install-app-deps", dist: "vite build" } });
+  assert.equal(project.suggestedBuildCommand, "npm ci && npm run dist");
+  assert.equal(project.directPackagerScript, undefined);
+
+  project = detect({ devDependencies: { "electron-builder": "^24.0.0" }, scripts: { release: "electron-builder --publish always", dist: "npm run compile && electron-builder -m" } });
+  assert.equal(project.suggestedBuildCommand, "npm ci && npm run release");
+
+  // electron-forge 只有 make 产出安装包，package 只是解包
+  project = detect({ devDependencies: { "@electron-forge/cli": "^7.0.0" }, scripts: { package: "electron-forge package", make: "electron-forge make" } });
+  assert.equal(project.suggestedPackager, "electron-forge");
+  assert.equal(project.suggestedBuildCommand, "npm ci && npm run make");
+  assert.equal(project.directPackagerScript, true);
+});
+
+test("the project's configured electron-builder output directory is searched first", () => {
+  const detect = (build) => detectProject([{ path: "package.json", content: JSON.stringify({ devDependencies: { electron: "^30.0.0", "electron-builder": "^24.0.0" }, build }) }]);
+  assert.deepEqual(detect({ directories: { output: "release/" } }).artifactDirectories, ["release", "dist", "out"]);
+  assert.deepEqual(detect({ directories: { output: "dist" } }).artifactDirectories, ["dist", "out"]);
+  // 仓库之外的路径一律忽略
+  assert.deepEqual(detect({ directories: { output: "../shared-out" } }).artifactDirectories, ["dist", "out"]);
+  assert.deepEqual(detect({ directories: { output: "/tmp/out" } }).artifactDirectories, ["dist", "out"]);
+  assert.deepEqual(detect({ appId: "com.example.widget" }).artifactDirectories, ["dist", "out"]);
+});
+
 test("detects Python projects as reviewed native-build candidates", () => {
   const project = detectProject([{ path: "pyproject.toml", content: "[project]\nname = 'widget'\n" }]);
   assert.equal(project.kind, "python");
