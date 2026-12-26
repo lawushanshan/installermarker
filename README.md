@@ -4,9 +4,12 @@
 
 中文文档请见 [README.zh-CN.md](README.zh-CN.md)。
 
-InstallerMarker is a local source packager: it reads an open-source project directory, runs the project's packaging command, collects distributable files, and writes a SHA-256 backed `package-manifest.json`. GitHub analysis and release review workflows remain available, but they are not required for local packaging.
+InstallerMarker turns open-source projects into verified installers for Windows, macOS, and Linux and publishes them as a GitHub Release. `installermarker pack <github-url>` collects digest-pinned upstream installers where they exist and builds the remaining platforms from source on GitHub-hosted runners; `installermarker publish` uploads the verified bundle as a draft release. For a project on your own machine, `installermarker package <directory>` runs its existing packaging command and writes a SHA-256 backed `package-manifest.json`.
 
 ## What version 0.2 does
+
+- Packs a GitHub repository into a verified Windows, macOS, and Linux installer bundle with one command, reusing upstream release installers and building the rest in GitHub Actions.
+- Publishes a verified bundle to a GitHub Release as a draft, checks every uploaded asset against its SHA-256, and publishes it only on request.
 
 - Accepts a public GitHub repository URL.
 - Reads repository metadata, release assets, and a small allowlist of standard manifest files, then extracts declared dependencies from supported root manifests.
@@ -43,6 +46,8 @@ npm install --global ./installermarker-0.2.8.tgz
 ```
 
 ```bash
+installermarker pack https://github.com/owner/repository
+installermarker publish dist/repository --repo your-name/repository --release-tag v1.2.3 --yes
 installermarker https://github.com/owner/repository
 installermarker https://github.com/owner/repository --recipe --format yaml
 installermarker package ./my-project --command "npm run dist" --artifact-dir dist --output-dir packages
@@ -82,6 +87,12 @@ INSTALLERMARKER_TIMEOUT_MS=60000 installermarker https://github.com/owner/reposi
 
 Slow networks can also raise the installer download timeout for `materialize` (default 600000 ms per file) with `INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS`.
 
+## Pack and distribute
+
+`installermarker pack <github-url>` produces a verified bundle in `dist/<repository>`: platforms whose latest GitHub Release already ships a digest-pinned installer are downloaded and verified, and the remaining platforms are built from source on GitHub-hosted runners in your fork. `installermarker publish <bundle> --repo <owner/repo> --release-tag <tag> --yes` uploads the bundle to a draft GitHub Release and checks every uploaded asset against its SHA-256; add `--public` to publish it.
+
+Building a platform requires the GitHub CLI (`gh auth login`). On Node.js 22 and earlier the built-in downloader cannot use a proxy; `pack` downloads through `gh`, which honors `HTTPS_PROXY`. Start with `installermarker pack <url> --dry-run` to see the plan, and see [pack and distribute](docs/pack.md).
+
 ## Examples
 
 See the [examples/](examples/) directory for comprehensive usage examples:
@@ -103,7 +114,7 @@ After the command finishes, InstallerMarker collects `.exe`, `.msi`, `.dmg`, `.p
 
 ## Interpretation
 
-`available` means the latest GitHub release includes a target-specific delivery artifact. The generated recipe distinguishes a reusable installer (`.msi`, `.dmg`, `.pkg`, `.AppImage`, `.deb`, or `.rpm`) from an archive that still needs installer wrapping. `likely` means a well-known native cross-platform project family was detected, but it still needs an isolated build and smoke test. `needs_review` means the source evidence is insufficient; it is not a failure and should result in an explicit human decision.
+`available` means the latest GitHub release includes a target-specific delivery artifact. The generated recipe distinguishes a reusable installer (`.msi` or `.exe` on Windows, `.dmg` or `.pkg` on macOS, `.AppImage`, `.deb`, or `.rpm` on Linux) from an archive that still needs installer wrapping. `likely` means a well-known native cross-platform project family was detected, but it still needs an isolated build and smoke test. `needs_review` means the source evidence is insufficient; it is not a failure and should result in an explicit human decision.
 
 The generated recipe deliberately contains `TODO` values for the executable entrypoint and build command. Confirm them before enabling any build worker.
 
@@ -137,7 +148,7 @@ For Electron and Tauri projects without ready-made installers, review the genera
 
 ## Project lifecycle
 
-Pull requests run syntax checks, unit tests, and a package-content check on Node.js 20 and 22. Pushing a tag such as `v0.2.0` creates an npm tarball, SHA-256 checksum, and GitHub Artifact Attestation, then attaches the assets to a GitHub Release. npm publishing is opt-in and requires configuring the `NPM_TOKEN` repository secret.
+Pull requests run syntax checks, unit tests, and a package-content check on Node.js 20, 22, and 24. Pushing a tag such as `v0.2.0` creates an npm tarball, SHA-256 checksum, and GitHub Artifact Attestation, then attaches the assets to a GitHub Release. npm publishing is opt-in and requires configuring the `NPM_TOKEN` repository secret.
 
 Before the first release, create a GitHub repository, add it as the `origin` remote, and push `main`:
 
@@ -154,9 +165,9 @@ The scheduled [OpenSSF Scorecard workflow](.github/workflows/scorecard.yml) and 
 
 ## Scope and roadmap
 
-Version 0.2 includes static analysis, pinned recipe generation, verified materialization of existing installers, reviewed Electron/Tauri, Go, Rust, and Python source-build paths with build provenance and build-produced SBOM evidence capture, read-only SBOM projection, plan-only smoke-test generation, external isolated smoke-result verification, plan-only signing requests, external protected signing-result verification, plan-only artifact scan requests, external approved scanner result verification, final release evidence aggregation, plan-only publish requests and publish-plan workflow generation, external protected publish-result verification and publish-verification workflow generation, a combined plan-only release gate for verified artifact directories, and release-gate bundle consistency verification. The next phase is opinionated packaging adapters, fuller dependency SBOM generation during builds, isolated smoke-test execution integration, approved scanner execution integration, and a protected signing service. Windows Authenticode and macOS Developer ID/notarization credentials must never be exposed to repository build scripts.
+Version 0.2 includes one-command multi-platform bundles and GitHub Release publication through `pack` and `publish`, static analysis, pinned recipe generation, verified materialization of existing installers, reviewed Electron/Tauri, Go, Rust, and Python source-build paths with build provenance and build-produced SBOM evidence capture, read-only SBOM projection, plan-only smoke-test generation, external isolated smoke-result verification, plan-only signing requests, external protected signing-result verification, plan-only artifact scan requests, external approved scanner result verification, final release evidence aggregation, plan-only publish requests and publish-plan workflow generation, external protected publish-result verification and publish-verification workflow generation, a combined plan-only release gate for verified artifact directories, and release-gate bundle consistency verification. The next phase is one-command packaging adapters for Go, Rust, and Python, installer signing and notarization, package-manager distribution channels such as winget and Homebrew, fuller dependency SBOM generation during builds, and isolated smoke-test execution integration. Windows Authenticode and macOS Developer ID/notarization credentials must never be exposed to repository build scripts.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [docs/architecture.md](docs/architecture.md), [docs/materialize.md](docs/materialize.md), [docs/verify.md](docs/verify.md), and [docs/releasing.md](docs/releasing.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [docs/architecture.md](docs/architecture.md), [docs/pack.md](docs/pack.md), [docs/materialize.md](docs/materialize.md), [docs/verify.md](docs/verify.md), and [docs/releasing.md](docs/releasing.md).
 
 Release history is maintained in [CHANGELOG.md](CHANGELOG.md).
 

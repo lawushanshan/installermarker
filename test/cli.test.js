@@ -245,3 +245,53 @@ test("accepts a version request without a repository URL", () => {
   const options = parseArguments(["--version"]);
   assert.equal(options.version, true);
 });
+test("parses pack commands with repeatable targets", () => {
+  const options = parseArguments([
+    "pack", "https://github.com/acme/widget",
+    "--target", "linux-x64", "--target", "windows-x64",
+    "--source", "build", "--command", "npm run dist", "--artifact-dir", "dist", "--fork", "alice/widget",
+    "--keep-branch", "--timeout-minutes", "90", "--dry-run", "--json"
+  ]);
+  assert.equal(options.command, "pack");
+  assert.equal(options.url, "https://github.com/acme/widget");
+  assert.deepEqual(options.targetPlatforms, ["linux-x64", "windows-x64"]);
+  assert.equal(options.source, "build");
+  assert.equal(options.buildCommand, "npm run dist");
+  assert.deepEqual(options.artifactDirectory, ["dist"]);
+  assert.equal(options.fork, "alice/widget");
+  assert.equal(options.keepBranch, true);
+  assert.equal(options.timeoutMinutes, 90);
+  assert.equal(options.dryRun, true);
+  assert.equal(options.format, "json");
+});
+
+test("single-target commands keep the first --target value", () => {
+  const options = parseArguments(["materialize", "recipe.json", "--output-dir", "artifacts", "--target", "linux-x64"]);
+  assert.equal(options.targetPlatform, "linux-x64");
+  assert.deepEqual(options.targetPlatforms, ["linux-x64"]);
+});
+
+test("pack rejects unrelated options, unknown sources, and invalid timeouts", () => {
+  assert.throws(() => parseArguments(["pack", "https://github.com/acme/widget", "--strict"]), /pack accepts/);
+  assert.throws(() => parseArguments(["pack", "https://github.com/acme/widget", "--source", "upstream"]), /--source must be auto, release, or build/);
+  assert.throws(() => parseArguments(["pack", "https://github.com/acme/widget", "--timeout-minutes", "0"]), /--timeout-minutes must be a positive integer/);
+});
+
+test("parses publish commands and requires a repository and tag", () => {
+  const options = parseArguments(["publish", "dist/widget", "--repo", "acme/releases", "--release-tag", "v1.0.0", "--public", "--prerelease", "--title", "Widget", "--notes-file", "notes.md", "--yes"]);
+  assert.equal(options.command, "publish");
+  assert.equal(options.artifactDirectory, "dist/widget");
+  assert.equal(options.repo, "acme/releases");
+  assert.equal(options.releaseTag, "v1.0.0");
+  assert.equal(options.public, true);
+  assert.equal(options.prerelease, true);
+  assert.equal(options.title, "Widget");
+  assert.equal(options.notesFile, "notes.md");
+  assert.equal(options.yes, true);
+  assert.throws(() => parseArguments(["publish", "dist/widget", "--release-tag", "v1.0.0"]), /publish requires --repo/);
+  assert.throws(() => parseArguments(["publish", "dist/widget", "--repo", "acme/releases"]), /publish requires --release-tag/);
+  assert.throws(() => parseArguments(["publish", "dist/widget", "--repo", "acme/releases", "--release-tag", "v1.0.0", "--command", "x"]), /publish accepts/);
+  const draft = parseArguments(["publish", "dist/widget", "--repo", "acme/releases", "--release-tag", "v1.0.0"]);
+  assert.equal(draft.public, false, "publishing publicly always requires an explicit flag");
+  assert.equal(draft.yes, false, "uploading always requires an explicit confirmation");
+});

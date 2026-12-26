@@ -142,3 +142,17 @@ test("warns when a recipe has no SPDX license evidence", () => {
   assert.equal(result.valid, true);
   assert.equal(result.warnings.some((item) => item.code === "license-unresolved"), true);
 });
+
+test("accepts Windows setup executables as reusable installers", () => {
+  const payload = Buffer.from("installer");
+  const recipe = validRecipe();
+  recipe.targets[0].input = {
+    name: "widget-setup.exe",
+    url: "https://github.com/acme/widget/releases/download/v1.0.0/widget-setup.exe",
+    size: payload.length,
+    digest: `sha256:${createHash("sha256").update(payload).digest("hex")}`
+  };
+  const result = validateRecipe(recipe);
+  assert.equal(result.readyForMaterialize, true);
+  assert.equal(result.materializableTargets[0].name, "widget-setup.exe");
+});

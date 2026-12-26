@@ -39,7 +39,13 @@ export async function runProcess(command, args, { cwd, env, shell = false, timeo
     child.on("close", (code, signal) => {
       clearTimeout(timeout);
       if (code === 0) resolvePromise({ stdout, stderr });
-      else rejectPromise(processError(command, code, signal));
+      else {
+        // 捕获模式下把输出挂在错误上，调用方可以向用户说明失败原因
+        const failure = processError(command, code, signal);
+        failure.stdout = stdout;
+        failure.stderr = stderr;
+        rejectPromise(failure);
+      }
     });
   });
 }

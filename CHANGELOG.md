@@ -4,6 +4,16 @@ All notable changes to InstallerMarker are documented here. Versions follow Sema
 
 ## Unreleased
 
+- Added a `pack` command that turns a GitHub repository into a verified Windows, macOS, and Linux installer bundle. It reuses digest-pinned upstream release installers and builds the remaining platforms on GitHub Actions through a temporary, read-only workflow pushed to the user's fork.
+- Added a `publish` command that uploads a verified bundle or artifact directory to a GitHub Release as a draft, compares every uploaded asset's size and SHA-256 digest with the local file, and publishes the release only with `--public`. It refuses a tag that already points at another commit, and it is the first command with external side effects, requiring `--yes`.
+- Added `schema/bundle-manifest.schema.json`; `verify`, `sbom`, and the plan commands now accept multi-platform bundle directories.
+- Windows `.exe` installers now count as reusable upstream installers, with setup packages ranked above portable builds, and unlabelled macOS installers are preferred over arm64-only builds for the `macos-universal` target.
+- Project detection now reads nested manifests from monorepo packages such as `apps/desktop` or `packages/app-desktop` when the root does not reveal a desktop app, and scopes the suggested build command and artifact directories to that package.
+- `--recipe` now writes JSON unless `--format yaml` is given or the `--output` file ends in `.yaml` or `.yml`, so `.json` output files no longer receive YAML.
+- GitHub API requests retry transient failures such as terminated connections, rate limits, and server errors up to twice and report the underlying cause.
+- `pack` downloads upstream installers through the GitHub CLI, which honors `HTTPS_PROXY` and the user's existing login; the built-in downloader remains the fallback when the CLI is not installed.
+- Rewrote the usage examples so their output matches the CLI, pinned the example workflow actions to commits, and corrected troubleshooting advice that would have weakened integrity checks.
+- Added the [pack and distribute guide](docs/pack.md) in English and Chinese.
 - Added a plan-only `release-plan` command that composes verification, SBOM, smoke-test, artifact-scan, and signing gates for verified artifact directories.
 - Added a no-secret `release-gate` workflow that downloads a verified workflow artifact directory and uploads review JSON for verification, SBOM, smoke, scan, signing, and release gates.
 - Added a no-secret `release-verify` workflow that downloads verified artifacts and raw external result JSON files, then uploads final release evidence verification.

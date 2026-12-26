@@ -1,3 +1,5 @@
+import { createRecipe } from "./recipe.js";
+
 function yamlValue(value) {
   if (value === null || value === undefined || value === "") return "''";
   if (typeof value === "boolean" || typeof value === "number") return String(value);
@@ -24,9 +26,11 @@ export function toYaml(value) {
   return `${yamlLines(value).join("\n")}\n`;
 }
 
-export function formatRecipe(report, format) {
+// `text` 是 CLI 的默认格式；配方是要落盘给 validate 读的文件，所以按输出文件扩展名决定序列化，避免 .json 文件里写入 YAML
+export function formatRecipe(report, format, { outputPath } = {}) {
   const recipe = createRecipe(report);
-  return format === "json" ? JSON.stringify(recipe, null, 2) : toYaml(recipe);
+  const serialization = format === "json" || format === "yaml" ? format : /\.(?:ya?ml)$/i.test(outputPath ?? "") ? "yaml" : "json";
+  return serialization === "json" ? JSON.stringify(recipe, null, 2) : toYaml(recipe);
 }
 
 export function formatReport(report, format) {
@@ -78,4 +82,3 @@ export function formatReport(report, format) {
   lines.push("", `Safety: ${report.analysis.safety}`);
   return lines.join("\n");
 }
-import { createRecipe } from "./recipe.js";

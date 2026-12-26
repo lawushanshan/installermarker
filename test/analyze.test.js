@@ -45,3 +45,42 @@ require github.com/acme/lib v1.2.3
   assert.equal(report.targets[0].selectedAsset.digest, "sha256:abc");
   assert.match(report.analysis.safety, /No repository code/);
 });
+
+function monorepoFetch(commitSha, treeSha, rootManifest, nestedManifest, requests) {
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64");
+  return async (url) => {
+    requests.push(url);
+    if (url.endsWith("/repos/acme/sample")) return jsonResponse({ name: "sample", default_branch: "main", license: { spdx_id: "MIT" } });
+    if (url.endsWith("/commits/main")) return jsonResponse({ sha: commitSha, commit: { tree: { sha: treeSha } } });
+    if (url.includes(`/git/trees/${treeSha}`)) return jsonResponse({ truncated: false, tree: [
+      { path: "package.json", type: "blob" },
+      { path: "apps/client/package.json", type: "blob" },
+      { path: "node_modules/dep/package.json", type: "blob" }
+    ] });
+    if (url.includes("/contents/package.json?ref=")) return jsonResponse({ encoding: "base64", size: 10, content: encode(rootManifest) });
+    if (url.includes("/contents/apps/client/package.json?ref=")) return jsonResponse({ encoding: "base64", size: 10, content: encode(nestedManifest) });
+    if (url.endsWith("/releases/latest")) return new Response("", { status: 404 });
+    throw new Error(`Unexpected request: ${url}`);
+  };
+}
+
+test("reads nested monorepo manifests when the root does not reveal a desktop app", async () => {
+  const requests = [];
+  const report = await analyzeRepository("https://github.com/acme/sample", {
+    fetch: monorepoFetch("a".repeat(40), "b".repeat(40), { name: "sample", workspaces: ["apps/*"] }, { devDependencies: { electron: "^30.0.0" }, scripts: { dist: "electron-builder build" } }, requests)
+  });
+  assert.equal(report.analysis.project.kind, "electron");
+  assert.equal(report.analysis.project.directory, "apps/client");
+  assert.ok(report.analysis.inspectedFiles.includes("apps/client/package.json"));
+  assert.equal(requests.some((url) => url.includes("/contents/node_modules/")), false);
+});
+
+test("does not read nested manifests when the root already declares a desktop app", async () => {
+  const requests = [];
+  const report = await analyzeRepository("https://github.com/acme/sample", {
+    fetch: monorepoFetch("a".repeat(40), "b".repeat(40), { name: "sample", devDependencies: { electron: "^30.0.0" } }, { devDependencies: { electron: "^30.0.0" } }, requests)
+  });
+  assert.equal(report.analysis.project.kind, "electron");
+  assert.equal(report.analysis.project.directory, undefined);
+  assert.equal(requests.some((url) => url.includes("/contents/apps/client/")), false);
+});

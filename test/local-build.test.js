@@ -96,6 +96,28 @@ test("local package manifests satisfy the schema contract", async () => {
   }
 });
 
+test("detects a monorepo desktop package and scopes the build command to it", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "installermarker-local-test-"));
+  try {
+    await mkdir(join(directory, "apps", "client"), { recursive: true });
+    await mkdir(join(directory, "node_modules", "dep"), { recursive: true });
+    await writeFile(join(directory, "package.json"), JSON.stringify({ name: "root", workspaces: ["apps/*"] }));
+    await writeFile(join(directory, "yarn.lock"), "lockfile\n");
+    await writeFile(join(directory, "node_modules", "dep", "package.json"), JSON.stringify({ devDependencies: { electron: "^30.0.0" } }));
+    await writeFile(join(directory, "apps", "client", "package.json"), JSON.stringify({
+      devDependencies: { electron: "^30.0.0" },
+      scripts: { dist: "electron-builder build" }
+    }));
+    const result = await inspectLocalProject(directory);
+    assert.equal(result.project.kind, "electron");
+    assert.equal(result.project.directory, "apps/client");
+    assert.equal(result.suggestedBuildCommand, "yarn install --frozen-lockfile && cd apps/client && yarn dist");
+    assert.deepEqual(result.artifactDirectories, ["apps/client/dist", "apps/client/out"]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("supports explicit artifact directories and dry-run without executing", async () => {
   const directory = await mkdtemp(join(tmpdir(), "installermarker-local-test-"));
   try {

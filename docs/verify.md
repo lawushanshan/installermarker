@@ -9,6 +9,8 @@ installermarker verify artifacts/linux --format json
 
 The directory must contain exactly one supported manifest: `artifacts.json` from `materialize`, or `build-artifacts.json` from `build`. The command validates its schema, rejects symbolic links and unsafe filenames, then recomputes the size and SHA-256 for every listed installer and any build-produced SBOM documents recorded in the manifest. It does not execute, mount, or install any artifact.
 
+A bundle created by `pack` is verified the same way. Its root holds `bundle-manifest.json` and one directory per platform, each with its own `artifacts.json` or `build-artifacts.json`; `verify` checks every platform directory and then compares it with the bundle manifest. `sbom` and the plan commands accept a bundle directory too.
+
 Verification checks integrity against the manifest. It does not prove an installer is benign or grant redistribution rights; review the recorded source and license evidence before publishing.
 
 Use `installermarker sbom artifacts/linux --format json` to project a verified manifest into a read-only component inventory. For source-build outputs, it also carries forward any verified build-produced SBOM documents as evidence. That command stays offline and never executes any artifact.

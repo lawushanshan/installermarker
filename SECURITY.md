@@ -14,6 +14,10 @@ The Scorecard workflow runs with read-only repository access plus only the `secu
 
 The source-build workflow runs explicitly reviewed repository code. It uses a protected environment, ephemeral hosted runners, `contents: read`, disabled checkout credential persistence, an isolated home, and a reduced environment passed to the target command. It does not make source builds safe for arbitrary unreviewed code; do not attach signing credentials, deployment tokens, or production secrets to the `source-build` environment.
 
+`pack` builds untrusted source code on GitHub-hosted runners inside a fork owned by the user. The generated workflow has `contents: read`, receives no secrets, and disables checkout credential persistence, so a build cannot publish or modify anything. It is pushed through the Git Data API, so the target repository is never cloned to the user's machine, and the temporary branch is deleted afterwards. Upstream installers collected by `pack` are checked by size and SHA-256 against the GitHub API digest regardless of whether the GitHub CLI or the built-in downloader fetched them. `pack` uses `--command` values exactly as given; treat them like `build.command` and review them for the pinned commit.
+
+`publish` uploads verified files to a GitHub Release through the user's own GitHub CLI login; InstallerMarker never reads or stores that credential. It requires `--yes`, creates drafts by default, never modifies a published release, and compares every uploaded asset with its local SHA-256 before `--public` publishes the release.
+
 ## Reporting a vulnerability
 
 Do not open a public issue for a suspected vulnerability. Use [GitHub's private vulnerability reporting form](https://github.com/lawushanshan/installermarker/security/advisories/new) instead.

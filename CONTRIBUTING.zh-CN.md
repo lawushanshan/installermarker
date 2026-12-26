@@ -16,6 +16,10 @@ npm run pack:dry-run
 
 修改配方格式时，必须同步更新 `schema/installermarker.schema.json` 并增加兼容性测试。已有 schema 版本必须保持可读，或者提供明确的迁移路径。
 
+`src/pack-collect.cjs` 是 `src/build.js` 中产物收集规则的独立副本，因为构建 runner 上不安装 InstallerMarker。规则变化时两处都要改。
+
+`publish` 是唯一具有外部副作用的命令。请保持它必须带 `--yes`、默认只创建草稿，并在任何内容公开之前用本地 SHA-256 校验上传结果。
+
 ## Pull Request
 
 请保持改动聚焦；新增检测能力时必须提供测试；支持的项目类型或目标平台策略发生变化时必须同步更新文档。维护者应在 CI 通过后合并，推荐使用 squash merge，并采用 Conventional Commit 格式的提交标题。

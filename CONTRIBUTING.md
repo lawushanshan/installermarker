@@ -14,6 +14,10 @@ Keep detectors deterministic. An analysis result must identify the concrete repo
 
 Recipe contract changes require updating `schema/installermarker.schema.json` and adding a compatibility test. Existing schema versions must remain readable or receive an explicit migration path.
 
+`src/pack-collect.cjs` is a standalone copy of the artifact collection rules in `src/build.js`, because build runners do not install InstallerMarker. Change both when those rules change.
+
+`publish` is the only command with external side effects. Keep it behind `--yes`, keep drafts the default, and verify uploads against the local SHA-256 before anything becomes public.
+
 ## Pull requests
 
 Use a focused change, include tests for new detection behavior, and update documentation when a supported project family or target policy changes. Maintainers should require CI before merge and use squash merges with conventional commit subjects.

@@ -1,0 +1,323 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { hashFile } from "../src/file-hash.js";
+import { createPackPlan, formatPackPlan, packRepository } from "../src/pack.js";
+import { verifyArtifactDirectory } from "../src/verify.js";
+
+const COMMIT = "a".repeat(40);
+const TREE = "b".repeat(40);
+const HEAD = "e".repeat(40);
+const sha256 = (payload) => createHash("sha256").update(payload).digest("hex");
+const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64");
+const jsonResponse = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
+
+function report(overrides = {}) {
+  const asset = (name, digest, size = 10) => ({ name, url: `https://github.com/acme/widget/releases/download/v1.2.3/${name}`, size, digest });
+  return {
+    source: { url: "https://github.com/acme/widget", commitSha: COMMIT, treeSha: TREE, license: "MIT" },
+    application: { name: "widget" },
+    analysis: {
+      project: {
+        kind: "electron",
+        strategy: "electron",
+        directory: "apps/client",
+        artifactDirectories: ["apps/client/dist", "apps/client/out"],
+        suggestedPackager: "electron-builder",
+        suggestedBuildCommand: "npm ci && cd apps/client && npm run dist"
+      },
+      dependencies: { lockfiles: [{ path: "package-lock.json", kind: "npm-package-lock" }] },
+      latestRelease: { tag: "v1.2.3", url: "https://github.com/acme/widget/releases/tag/v1.2.3" }
+    },
+    targets: [
+      { id: "windows-x64", status: "available", artifact: "installer", selectedAsset: asset("widget-setup.exe", null), reason: "Installer asset available: widget-setup.exe" },
+      { id: "macos-universal", status: "available", artifact: "installer", selectedAsset: asset("widget.dmg", `sha256:${"c".repeat(64)}`, 20), reason: "Installer asset available: widget.dmg" },
+      { id: "linux-x64", status: "likely", artifact: null, selectedAsset: null, reason: "electron commonly supports native cross-platform builds" }
+    ],
+    ...overrides
+  };
+}
+
+test("pack plans reuse digest-pinned upstream installers and build the remaining platforms", () => {
+  const plan = createPackPlan(report());
+  assert.deepEqual(plan.targets.map((target) => [target.platform, target.origin]), [["windows-x64", "build"], ["macos-universal", "release"], ["linux-x64", "build"]]);
+  assert.match(plan.targets[0].reason, /upstream widget-setup\.exe has no SHA-256 digest/);
+  assert.equal(plan.targets[1].asset.name, "widget.dmg");
+  assert.equal(plan.application.version, "1.2.3");
+  assert.equal(plan.build.command, "npm ci && cd apps/client && npm run dist");
+  assert.equal(plan.build.strategy, "electron");
+  assert.equal(plan.build.nodeCache, "npm");
+  assert.equal(plan.build.needsNode, true);
+  assert.equal(plan.build.tauri, false);
+  assert.equal(plan.build.directory, "apps/client");
+  assert.deepEqual(plan.source, { repository: "https://github.com/acme/widget", commit: COMMIT, license: "MIT" });
+});
+
+test("--source release refuses platforms without a verified upstream installer", () => {
+  assert.throws(() => createPackPlan(report(), { source: "release" }), /Cannot reuse an upstream installer for windows-x64: upstream widget-setup\.exe has no SHA-256 digest/);
+  const plan = createPackPlan(report(), { source: "release", targets: ["macos-universal"] });
+  assert.deepEqual(plan.targets.map((target) => target.origin), ["release"]);
+  assert.equal(plan.build, undefined);
+});
+
+test("--source build rebuilds every requested platform exactly once", () => {
+  const plan = createPackPlan(report(), { source: "build", targets: ["macos-universal", "macos-universal"] });
+  assert.deepEqual(plan.targets.map((target) => [target.platform, target.origin]), [["macos-universal", "build"]]);
+  assert.throws(() => createPackPlan(report(), { targets: ["freebsd-x64"] }), /Unsupported target platform: freebsd-x64/);
+  assert.throws(() => createPackPlan(report(), { source: "upstream" }), /--source must be one of: auto, release, build/);
+});
+
+test("projects without a derivable packaging command require --command", () => {
+  const base = report({ analysis: { project: { kind: "go", strategy: "go-native", evidence: "go.mod found" }, dependencies: { lockfiles: [] }, latestRelease: null } });
+  assert.throws(() => createPackPlan(base), /cannot derive a packaging command for this go project/);
+  const plan = createPackPlan(base, { command: "goreleaser release --snapshot --clean", artifactDirectories: ["dist"] });
+  assert.equal(plan.build.strategy, "go-native");
+  assert.equal(plan.build.needsNode, false);
+  assert.equal(plan.build.nodeCache, null);
+  assert.equal(plan.application.version, COMMIT.slice(0, 7));
+});
+
+test("custom commands on unrecognized projects record a custom strategy and reject Actions expressions", () => {
+  const base = report({ analysis: { project: { kind: "unknown", strategy: "manual", evidence: "No supported root manifest found" }, dependencies: {}, latestRelease: null } });
+  const plan = createPackPlan(base, { command: "./build.sh" });
+  assert.equal(plan.build.strategy, "custom");
+  assert.deepEqual(plan.build.artifactDirectories, ["dist", "build", "out", "release"]);
+  assert.equal(createPackPlan(base, { command: "npm run package" }).build.needsNode, true);
+  assert.throws(() => createPackPlan(base, { command: "echo ${{ secrets.GITHUB_TOKEN }}" }), /must not contain GitHub Actions expressions/);
+});
+
+test("electron-builder projects without a packaging script fall back to an explicit non-publishing build", () => {
+  const base = report({
+    analysis: {
+      project: { kind: "electron", strategy: "electron", artifactDirectories: ["dist", "out"], suggestedPackager: "electron-builder", suggestedBuildCommand: null },
+      dependencies: { lockfiles: [{ path: "pnpm-lock.yaml", kind: "pnpm-lock" }] },
+      latestRelease: null
+    }
+  });
+  const plan = createPackPlan(base);
+  assert.equal(plan.build.command, "npm ci && npx electron-builder --publish never");
+  assert.equal(plan.build.nodeCache, "pnpm");
+});
+
+// 假的 GitHub API：根 package.json 声明 electron，最新 Release 只有一个带 digest 的 macOS 安装包
+function fakeGitHub(payload) {
+  const dmgUrl = "https://github.com/acme/widget/releases/download/v1.2.3/widget.dmg";
+  const requests = [];
+  const fetch = async (url) => {
+    requests.push(url);
+    if (url.endsWith("/repos/acme/widget")) return jsonResponse({ name: "widget", default_branch: "main", license: { spdx_id: "MIT" } });
+    if (url.endsWith("/commits/main")) return jsonResponse({ sha: COMMIT, commit: { tree: { sha: TREE } } });
+    if (url.includes(`/git/trees/${TREE}`)) return jsonResponse({ truncated: false, tree: [{ path: "package.json", type: "blob" }, { path: "package-lock.json", type: "blob" }] });
+    if (url.includes("/contents/package.json?ref=")) return jsonResponse({ encoding: "base64", size: 10, content: encode({ devDependencies: { electron: "^30.0.0" }, scripts: { dist: "electron-builder build" } }) });
+    if (url.endsWith("/releases/latest")) return jsonResponse({
+      assets: [{ name: "widget.dmg", browser_download_url: dmgUrl, size: payload.length, digest: `sha256:${sha256(payload)}` }],
+      tag_name: "v1.2.3",
+      html_url: "https://github.com/acme/widget/releases/tag/v1.2.3"
+    });
+    if (url === dmgUrl) {
+      const response = new Response(payload, { status: 200, headers: { "content-length": String(payload.length) } });
+      Object.defineProperty(response, "url", { value: "https://release-assets.githubusercontent.com/github-production-release-asset/widget" });
+      return response;
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  };
+  return { fetch, requests };
+}
+
+async function writeBuiltPlatform(directory, platform) {
+  const name = platform === "windows-x64" ? "widget-setup.exe" : "widget.AppImage";
+  const payload = Buffer.from(`built ${platform}`);
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, name), payload);
+  await writeFile(join(directory, "build-artifacts.json"), `${JSON.stringify({
+    schemaVersion: 1,
+    source: { repository: "https://github.com/acme/widget", commit: COMMIT, license: "MIT" },
+    build: { strategy: "electron", command: "npm ci && npm run dist", platform },
+    provenance: {
+      startedAt: "2026-01-01T00:00:00.000Z",
+      finishedAt: "2026-01-01T00:00:01.000Z",
+      durationMs: 1000,
+      runner: { nodeVersion: "v22.0.0", platform: "linux", arch: "x64" }
+    },
+    artifacts: [{ platform, name, size: payload.length, sha256: sha256(payload), sourcePath: `dist/${name}` }]
+  }, null, 2)}\n`);
+}
+
+// 假的 gh：记录每次调用，按 Git Data API 的顺序返回固定的对象 SHA
+function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = true, dmg = Buffer.from("upstream dmg") } = {}) {
+  const calls = [];
+  const bodies = {};
+  let lists = 0;
+  const run = async (command, args) => {
+    assert.equal(command, "gh");
+    calls.push(args);
+    if (args.length === 1 && args[0] === "--version") {
+      if (available) return { stdout: "gh version 2.73.0\n", stderr: "" };
+      throw Object.assign(new Error("Could not start gh: spawn gh ENOENT"), { stdout: "", stderr: "" });
+    }
+    const [kind, sub] = args;
+    if (kind === "api") {
+      const method = args[2];
+      const path = args[3];
+      const input = args.includes("--input") ? args[args.indexOf("--input") + 1] : undefined;
+      const body = input ? JSON.parse(await readFile(input, "utf8")) : undefined;
+      if (method === "POST" && path === "repos/acme/widget/forks") return { stdout: JSON.stringify({ full_name: "alice/widget" }), stderr: "" };
+      if (path === "repos/alice/widget") return { stdout: "{}", stderr: "" };
+      if (path.endsWith("/actions/permissions")) return { stdout: "", stderr: "" };
+      if (path.endsWith("/git/blobs")) { bodies.blob = body; return { stdout: JSON.stringify({ sha: "f".repeat(40) }), stderr: "" }; }
+      if (path.endsWith("/git/trees")) { bodies.tree = body; return { stdout: JSON.stringify({ sha: "1".repeat(40) }), stderr: "" }; }
+      if (path.endsWith("/git/commits")) { bodies.commit = body; return { stdout: JSON.stringify({ sha: HEAD }), stderr: "" }; }
+      if (path.endsWith("/git/refs") && method === "POST") { bodies.ref = body; return { stdout: JSON.stringify({ ref: body.ref }), stderr: "" }; }
+      if (method === "DELETE") return { stdout: "", stderr: "" };
+    }
+    if (kind === "run" && sub === "list") {
+      lists += 1;
+      const state = runStates[Math.min(lists - 1, runStates.length - 1)];
+      const runs = state === "none" ? [] : [{ databaseId: 4242, status: state, conclusion: state === "completed" ? "failure" : null, headSha: HEAD.toUpperCase() }];
+      return { stdout: JSON.stringify(runs), stderr: "" };
+    }
+    if (kind === "run" && sub === "view" && args.includes("--json")) return { stdout: JSON.stringify({ jobs }), stderr: "" };
+    if (kind === "run" && sub === "view") return { stdout: "2026-01-01T00:00:00Z No linux-x64 installer was found in: dist, out.\n", stderr: "" };
+    if (kind === "run" && sub === "download") {
+      await writeBuiltPlatform(args[args.indexOf("--dir") + 1], args[args.indexOf("--name") + 1].replace("installermarker-pack-", ""));
+      return { stdout: "", stderr: "" };
+    }
+    if (kind === "release" && sub === "download") {
+      await mkdir(args[args.indexOf("--dir") + 1], { recursive: true });
+      await writeFile(join(args[args.indexOf("--dir") + 1], args[args.indexOf("--pattern") + 1]), dmg);
+      return { stdout: "", stderr: "" };
+    }
+    throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+  };
+  const deletions = () => calls.filter((args) => args[2] === "DELETE").map((args) => args[3]);
+  const downloads = () => calls.filter((args) => args[0] === "run" && args[1] === "download").map((args) => args[args.indexOf("--name") + 1]);
+  return { run, calls, bodies, deletions, downloads };
+}
+
+const SUCCESSFUL_JOBS = [{ name: "Build windows-x64", conclusion: "success" }, { name: "Build linux-x64", conclusion: "success" }];
+
+async function withScratch(run) {
+  const directory = await mkdtemp(join(tmpdir(), "installermarker-pack-test-"));
+  try {
+    return await run(directory);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function harness({ payload = Buffer.from("upstream dmg"), jobs = SUCCESSFUL_JOBS, runStates, available, downloaded } = {}) {
+  const github = fakeGitHub(payload);
+  const gh = fakeGh({ jobs, runStates, available, dmg: downloaded ?? payload });
+  let now = 1_700_000_000_000;
+  return {
+    github,
+    gh,
+    options: {
+      fetch: github.fetch,
+      run: gh.run,
+      clock: () => now,
+      sleep: async (ms) => { now += ms; },
+      pollMs: 15_000,
+      startupGraceMs: 30_000,
+      downloadTimeoutMs: 60_000
+    }
+  };
+}
+
+test("pack builds missing platforms in a fork, reuses upstream installers, and writes a verified bundle", async () => withScratch(async (directory) => {
+  const output = join(directory, "bundle");
+  const { github, gh, options } = harness();
+  const result = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output });
+
+  assert.deepEqual(result.bundle.platforms.map((platform) => `${platform.platform}:${platform.origin}`), ["windows-x64:build", "macos-universal:release", "linux-x64:build"]);
+  assert.equal((await verifyArtifactDirectory(output)).artifacts.length, 3);
+  assert.deepEqual(result.warnings, []);
+
+  const lines = (await readFile(join(output, "SHA256SUMS"), "utf8")).trim().split("\n");
+  assert.deepEqual(lines.map((line) => line.slice(66)), ["linux-x64/widget.AppImage", "macos-universal/widget.dmg", "windows-x64/widget-setup.exe"]);
+  for (const line of lines) assert.equal(await hashFile(join(output, line.slice(66))), line.slice(0, 64));
+
+  // 推送的是“上游 commit 之上只多一个 workflow”的临时分支，跑完后删除
+  const branch = gh.bodies.ref.ref.replace("refs/heads/", "");
+  assert.match(branch, /^installermarker-pack-/);
+  assert.equal(gh.bodies.tree.base_tree, TREE);
+  assert.deepEqual(gh.bodies.commit.parents, [COMMIT]);
+  assert.equal(gh.bodies.tree.tree[0].path, ".github/workflows/installermarker-pack.yml");
+  const workflow = Buffer.from(gh.bodies.blob.content, "base64").toString("utf8");
+  assert.match(workflow, /name: InstallerMarker pack/);
+  assert.match(workflow, /run: npm ci && npm run dist/);
+  assert.match(workflow, /contents: read/);
+  assert.doesNotMatch(workflow, /secrets\./);
+  assert.deepEqual(gh.deletions(), [`repos/alice/widget/git/refs/heads/${branch}`]);
+  assert.deepEqual(gh.downloads(), ["installermarker-pack-windows-x64", "installermarker-pack-linux-x64"]);
+  const download = gh.calls.find((args) => args[0] === "release" && args[1] === "download");
+  assert.deepEqual(download, ["release", "download", "v1.2.3", "--repo", "acme/widget", "--pattern", "widget.dmg", "--dir", download[download.indexOf("--dir") + 1]]);
+  assert.equal(github.requests.includes("https://github.com/acme/widget/releases/download/v1.2.3/widget.dmg"), false, "downloads go through the GitHub CLI when it is installed");
+  assert.match(formatPackPlan(result.plan), /macos-universal\s+release\s+widget\.dmg/);
+}));
+
+test("a failed build job reports the platform and log tail, and still removes the temporary branch", async () => withScratch(async (directory) => {
+  const output = join(directory, "bundle");
+  const { gh, options } = harness({ jobs: [{ name: "Build windows-x64", conclusion: "success" }, { name: "Build linux-x64", conclusion: "failure" }] });
+  await assert.rejects(
+    () => packRepository("https://github.com/acme/widget", { ...options, outputDir: output }),
+    /Building linux-x64 failed in alice\/widget: https:\/\/github\.com\/alice\/widget\/actions\/runs\/4242\.[\s\S]*No linux-x64 installer was found/
+  );
+  assert.equal(gh.deletions().length, 1);
+  assert.deepEqual(await readdir(output), []);
+}));
+
+test("dry runs produce the plan and workflow without calling the GitHub CLI or writing files", async () => withScratch(async (directory) => {
+  const output = join(directory, "bundle");
+  const { gh, options } = harness();
+  const { plan, warnings } = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output, dryRun: true });
+  assert.match(plan.build.workflow, /name: InstallerMarker pack/);
+  assert.deepEqual(warnings, []);
+  assert.equal(gh.calls.length, 0);
+  await assert.rejects(() => readdir(output), /ENOENT/);
+}));
+
+test("--keep-branch leaves the temporary branch in place for debugging", async () => withScratch(async (directory) => {
+  const { gh, options } = harness();
+  await packRepository("https://github.com/acme/widget", { ...options, outputDir: join(directory, "bundle"), keepBranch: true });
+  assert.deepEqual(gh.deletions(), []);
+}));
+
+test("a workflow that never starts is reported with a hint and the branch is cleaned up", async () => withScratch(async (directory) => {
+  const { gh, options } = harness({ runStates: ["none"] });
+  await assert.rejects(
+    () => packRepository("https://github.com/acme/widget", { ...options, outputDir: join(directory, "bundle") }),
+    /No workflow run started for branch installermarker-pack-[\w-]+ in alice\/widget.*github\.com\/alice\/widget\/actions/
+  );
+  assert.equal(gh.deletions().length, 1);
+}));
+
+test("existing output is refused before anything is built or downloaded", async () => withScratch(async (directory) => {
+  const output = join(directory, "bundle");
+  await mkdir(join(output, "macos-universal"), { recursive: true });
+  const { gh, options } = harness();
+  await assert.rejects(() => packRepository("https://github.com/acme/widget", { ...options, outputDir: output }), /Refusing to overwrite existing output/);
+  assert.equal(gh.calls.length, 0);
+}));
+
+test("without the GitHub CLI, upstream installers are downloaded with the built-in downloader", async () => withScratch(async (directory) => {
+  const output = join(directory, "bundle");
+  const { github, gh, options } = harness({ available: false });
+  const result = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output });
+  assert.equal(gh.calls.filter((args) => args[0] === "release").length, 0);
+  assert.ok(github.requests.includes("https://github.com/acme/widget/releases/download/v1.2.3/widget.dmg"));
+  assert.equal(result.bundle.platforms.find((platform) => platform.origin === "release").artifacts[0].name, "widget.dmg");
+}));
+
+test("a GitHub CLI download that disagrees with the upstream digest is rejected", async () => withScratch(async (directory) => {
+  const output = join(directory, "bundle");
+  const { options } = harness({ downloaded: Buffer.from("tampered dmg!!") });
+  await assert.rejects(
+    () => packRepository("https://github.com/acme/widget", { ...options, outputDir: output }),
+    /Size mismatch for widget\.dmg|SHA-256 mismatch for widget\.dmg\.[\s\S]*set HTTPS_PROXY/
+  );
+  await assert.rejects(() => readdir(join(output, "macos-universal")), /ENOENT/);
+}));

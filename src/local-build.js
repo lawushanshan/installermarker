@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { access, copyFile, lstat, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { basename, join, relative, resolve, sep } from "node:path";
-import { detectProject } from "./detect.js";
+import { detectProject, isIgnoredProjectDirectory, isNestedDesktopManifestPath } from "./detect.js";
 import { runProcess } from "./build.js";
 
 const HOST_TARGETS = { win32: "windows-x64", darwin: "macos-universal", linux: "linux-x64" };
@@ -56,22 +56,39 @@ function packageManagerCommand(files, manifest) {
   return { install: paths.has("package-lock.json") || paths.has("npm-shrinkwrap.json") ? "npm ci" : "npm install", run: "npm run" };
 }
 
-function packageScriptCommand(content, files, project) {
+function packageScriptCommand(content, files, project, directory = "") {
   try {
     const manifest = JSON.parse(content);
     const scripts = manifest.scripts ?? {};
     const dependencies = { ...manifest.dependencies, ...manifest.devDependencies };
     const manager = packageManagerCommand(files, manifest);
-    if (project.kind === "tauri" && scripts.tauri) return `${manager.install} && ${manager.run} tauri -- build`;
+    const location = directory ? `cd ${directory} && ` : "";
+    if (project.kind === "tauri" && scripts.tauri) return `${manager.install} && ${location}${manager.run} tauri -- build`;
     const packagerScript = dependencies["electron-builder"]
       ? Object.entries(scripts).find(([, command]) => typeof command === "string" && /(?:^|\s)electron-builder(?:\s|$)/.test(command))?.[0]
       : dependencies["@electron-forge/cli"]
         ? Object.entries(scripts).find(([, command]) => typeof command === "string" && /(?:^|\s)electron-forge(?:\s|$)/.test(command))?.[0]
         : null;
     const script = packagerScript ?? ["dist", "make", "package", "compile", "build"].find((name) => scripts[name]);
-    return script ? `${manager.install} && ${manager.run} ${script}` : null;
+    return script ? `${manager.install} && ${location}${manager.run} ${script}` : null;
   } catch {
     return null;
+  }
+}
+
+const SKIPPED_LOCAL_DIRECTORIES = new Set(["dist", "build", "out", "target", "coverage"]);
+
+// 与 inspect 一致：读取 monorepo 子包里的桌面应用清单，最多向下三层，不跟随符号链接
+async function nestedDesktopFiles(root, files, relative = "", depth = 0) {
+  if (depth >= 3) return;
+  for (const entry of await readdir(join(root, relative), { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+    const path = relative ? `${relative}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      if (!isIgnoredProjectDirectory(entry.name) && !SKIPPED_LOCAL_DIRECTORIES.has(entry.name)) await nestedDesktopFiles(root, files, path, depth + 1);
+    } else if (entry.isFile() && isNestedDesktopManifestPath(path)) {
+      files.push({ path, content: await readFile(join(root, path), "utf8") });
+    }
   }
 }
 
@@ -81,15 +98,17 @@ export async function inspectLocalProject(projectDirectory) {
   if (!metadata.isDirectory()) throw new Error(`Project path is not a directory: ${directory}`);
   const files = await projectFiles(directory);
   if (!files.length) throw new Error(`No supported project manifest found in: ${directory}`);
-  const project = detectProject(files);
-  const packageJson = files.find((file) => file.path === "package.json");
-  const localPackageCommand = packageJson ? packageScriptCommand(packageJson.content, files, project) : null;
+  let project = detectProject(files);
+  if (project.kind === "node" || project.kind === "unknown") {
+    await nestedDesktopFiles(directory, files);
+    project = detectProject(files);
+  }
+  const packageDirectory = project.directory ?? "";
+  const packageJson = files.find((file) => file.path === [packageDirectory, "package.json"].filter(Boolean).join("/"));
+  const localPackageCommand = packageJson ? packageScriptCommand(packageJson.content, files, project, packageDirectory) : null;
   const suggestedBuildCommand = localPackageCommand ?? project.suggestedBuildCommand;
-  const artifactDirectories = project.artifactDirectories?.length
-    ? project.artifactDirectories
-    : project.kind === "electron"
-      ? ["dist", "out"]
-      : ["dist", "build"];
+  const fallbackDirectories = (project.kind === "electron" ? ["dist", "out"] : ["dist", "build"]).map((path) => [packageDirectory, path].filter(Boolean).join("/"));
+  const artifactDirectories = project.artifactDirectories?.length ? project.artifactDirectories : fallbackDirectories;
   return { directory, project, suggestedBuildCommand, artifactDirectories };
 }
 

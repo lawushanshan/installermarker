@@ -29,7 +29,7 @@
   "scripts": {
     "start": "node ./bin/installermarker.js",
     "test": "node --test",
-    "check": "node --check ./bin/installermarker.js && node --check ./src/*.js",
+    "check": "node --check ./bin/installermarker.js && node --check ./src/*.js && node --check ./src/pack-collect.cjs",
     "pack:dry-run": "npm pack --dry-run"
   },
   "keywords": [

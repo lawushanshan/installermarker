@@ -1,0 +1,91 @@
+# Pack and distribute
+
+`pack` turns a public GitHub repository into a verified bundle of Windows, macOS, and Linux installers with one command. `publish` uploads that bundle to a GitHub Release.
+
+```bash
+installermarker pack https://github.com/owner/repository --dry-run   # show the plan first
+installermarker pack https://github.com/owner/repository
+installermarker publish dist/repository --repo your-name/repository --release-tag v1.2.3            # show the upload plan
+installermarker publish dist/repository --repo your-name/repository --release-tag v1.2.3 --yes       # create the draft release
+```
+
+## What `pack` does
+
+1. It inspects the repository read-only and pins the source commit, exactly like `inspect`.
+2. For each requested platform it chooses where the installer comes from:
+   - **release**: the latest GitHub Release already ships a platform installer (`.msi` or `.exe`, `.dmg` or `.pkg`, `.AppImage`, `.deb`, or `.rpm`) with a GitHub-published SHA-256 digest. The file is downloaded and its size and digest are verified.
+   - **build**: every other platform is built from source in GitHub Actions.
+3. It verifies each platform directory and writes a bundle manifest and checksums next to it.
+
+The output directory is `dist/<repository name>` unless `--output-dir` says otherwise:
+
+```text
+dist/repository/
+  bundle-manifest.json        # source commit, release, and the verified artifacts of every platform
+  SHA256SUMS                  # sha256sum-compatible, one line per installer and SBOM document
+  windows-x64/                # installers plus artifacts.json (release) or build-artifacts.json (build)
+  macos-universal/
+  linux-x64/
+```
+
+`installermarker verify dist/repository` re-checks the whole bundle offline, and `sbom`, `smoke-plan`, `sign-plan`, `scan-plan`, and `release-plan` accept a bundle directory as well.
+
+### Options
+
+| Option | Meaning |
+|---|---|
+| `--target <platform>` | `windows-x64`, `macos-universal`, or `linux-x64`; repeat for several platforms. Default: all three. |
+| `--source auto\|release\|build` | `auto` (default) reuses verified upstream installers and builds the rest. `release` refuses to build. `build` rebuilds every requested platform. |
+| `--command <command>` | Packaging command to run when none can be derived from the project. |
+| `--artifact-dir <directory>` | Directory that receives built installers; repeatable. Defaults to the detected output directories. |
+| `--fork <owner/repo>` | Repository to build in. Default: your fork of the source repository. |
+| `--output-dir <directory>` | Bundle location. Existing bundles are never overwritten. |
+| `--keep-branch` | Keep the temporary workflow branch in the fork for debugging. |
+| `--timeout-minutes <n>` | How long to wait for the GitHub Actions build. Default: 60. |
+| `--dry-run` | Print the plan, and the generated workflow when a build is needed, without building, downloading, or writing. |
+
+## Building from source
+
+Building needs the [GitHub CLI](https://cli.github.com), installed and logged in with `gh auth login`.
+
+InstallerMarker never clones the target project to your machine. It uses the Git Data API to add one commit on top of the pinned upstream commit in your fork. That commit contains only `.github/workflows/installermarker-pack.yml`. The commit is pushed as a temporary branch named `installermarker-pack-*`, which starts a matrix of native Windows, macOS, and Ubuntu runners. When the matrix finishes, InstallerMarker downloads the artifacts, verifies them, and deletes the branch again.
+
+The workflow runs the target project's own packaging command. That command executes untrusted source code, so the workflow is locked down the same way as the `build` workflow:
+
+- `permissions: contents: read`, no secrets, and `persist-credentials: false` on checkout, so a build cannot publish or modify anything.
+- Only platform installers and build-produced SBOM documents are collected, hashed, and uploaded.
+- Third-party actions are pinned to the same commits as InstallerMarker's own workflows.
+
+### Which build command runs
+
+| Project | Command |
+|---|---|
+| Electron with Electron Builder or Electron Forge | the project's own script that invokes the packager; otherwise `npx electron-builder --publish never` or `npx electron-forge make` |
+| Tauri | `npm run tauri -- build`, with the Linux WebKit prerequisites installed on the Ubuntu runner |
+| Anything else | whatever you pass with `--command`, plus `--artifact-dir` if the output directory is not detected |
+
+Go, Rust, and Python projects therefore still need an explicit `--command`. One-command adapters for them are planned.
+
+## Publishing
+
+`publish` is the only InstallerMarker command that changes anything outside your working directory, so it is deliberately gated:
+
+- The directory must pass `verify` first.
+- Without `--yes` the command only prints the upload plan. `--dry-run` does the same without contacting GitHub.
+- The release is created as a **draft**. `--public` publishes it after the upload has been verified; `--prerelease` marks it as a prerelease.
+- After uploading, InstallerMarker reads the release back through the API and compares every asset's size and SHA-256 digest with the local file. A mismatch fails the command.
+- The tag points at the commit that was actually built, so `--repo` must be a repository that contains that commit: the source repository or a fork of it. If a tag with that name already exists and points at a different commit, `publish` refuses and asks for another `--release-tag`. A fork carries the upstream tags, so reusing an upstream tag name such as `v1.2.3` on a fork usually needs a distinct name such as `v1.2.3-repack`.
+
+The release contains the installers, any build-produced SBOM documents, the manifests (`bundle-manifest.json` plus one manifest per platform), and a `SHA256SUMS` file. The default release notes list every installer with its SHA-256; pass `--notes-file` to replace them and `--title` to change the title.
+
+Re-running `publish` against an existing draft only uploads assets that are missing, and refuses to touch an asset whose content differs. A release that is already public is never modified.
+
+## Proxies and private repositories
+
+The GitHub CLI honors `HTTPS_PROXY`, so `pack` downloads upstream installers through `gh release download` whenever the CLI is installed. That also makes private repositories work with your existing `gh` login.
+
+Node.js 22 and earlier ship a built-in `fetch` that ignores proxy settings. When `gh` is not installed, `pack` falls back to the built-in downloader, and `inspect` and `materialize` always use it, so those paths need direct access to `api.github.com` and `github.com`. On Node.js 24 or later, set `NODE_USE_ENV_PROXY=1` to let the built-in downloader use `HTTPS_PROXY`.
+
+## Not covered yet
+
+`pack` does not sign or notarize installers, and `publish` only targets GitHub Releases. Winget, Homebrew, and Linux package repositories, plus isolated smoke tests, remain on the roadmap.

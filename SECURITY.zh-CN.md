@@ -16,6 +16,10 @@ Scorecard 工作流只使用只读仓库权限，以及发布 SARIF 结果和 Sc
 
 源码构建工作流会执行经过明确审核的仓库代码。它使用受保护 environment、临时托管 Runner、`contents: read`、禁用检出凭据保留、隔离 home，以及传给目标命令的精简环境。这并不能让任意未审核代码变得安全；绝不能向 `source-build` environment 配置签名证书、部署令牌或生产密钥。
 
+`pack` 会在用户自己账号下的 fork 里、GitHub 托管的 Runner 上构建不可信的源码。生成的 workflow 只有 `contents: read`、不接收任何 secret、并禁用检出凭据保留，因此构建过程无法发布或修改任何东西。它通过 Git Data API 推送，目标仓库不会被克隆到用户机器上，临时分支事后会删除。`pack` 收集的上游安装包无论是通过 GitHub CLI 还是内置下载获取，都会按 GitHub API 的 digest 校验大小和 SHA-256。`pack` 原样执行 `--command` 传入的命令；请像对待 `build.command` 一样，针对固定 commit 审核它。
+
+`publish` 通过用户自己的 GitHub CLI 登录（InstallerMarker 不读取也不保存该凭据）把校验过的文件上传为 GitHub Release。它必须带 `--yes` 才执行，默认只创建草稿，从不修改已公开的 Release，并在 `--public` 对外公开之前把每个上传资产与本地 SHA-256 比对。
+
 ## 漏洞报告
 
 请勿通过公开 Issue 报告疑似漏洞，请使用 [GitHub 私密漏洞报告表单](https://github.com/lawushanshan/installermarker/security/advisories/new)。

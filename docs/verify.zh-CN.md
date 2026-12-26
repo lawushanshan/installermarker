@@ -11,6 +11,8 @@ installermarker verify artifacts/linux --format json
 
 目录必须恰好包含一种受支持的清单：`materialize` 生成的 `artifacts.json`，或 `build` 生成的 `build-artifacts.json`。命令会验证清单 Schema，拒绝符号链接和不安全文件名，并重新计算每个安装包以及清单记录的构建产出 SBOM 文档的大小与 SHA-256。它不会执行、挂载或安装任何产物。
 
+`pack` 生成的安装包集合用同样的方式校验：根目录放 `bundle-manifest.json`，每个平台一个子目录并各自带 `artifacts.json` 或 `build-artifacts.json`；`verify` 先逐个校验平台目录，再与 bundle 清单比对。`sbom` 和各个 plan 命令同样接受集合目录。
+
 验证只能证明文件相对于清单的完整性，不能证明安装包无害，也不代表获得再分发许可；发布前仍须审核记录的源代码和许可证证据。
 
 使用 `installermarker sbom artifacts/linux --format json` 可以把已验证清单投影成只读的组件清单。对于源码构建输出，它还会把已验证的构建产出 SBOM 文档作为证据带出。这个命令同样保持离线，也不会执行任何产物。

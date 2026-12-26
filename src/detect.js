@@ -1,8 +1,9 @@
 const TARGETS = [
-  { id: "windows-x64", label: "Windows x64", patterns: [/\.msi$/i, /\.exe$/i, /windows|win32|win64|win-/i], installer: /\.msi$/i },
+  { id: "windows-x64", label: "Windows x64", patterns: [/\.msi$/i, /\.exe$/i, /windows|win32|win64|win-/i], installer: /\.(msi|exe)$/i },
   { id: "macos-universal", label: "macOS", patterns: [/\.dmg$/i, /\.pkg$/i, /macos|darwin|osx/i], installer: /\.(dmg|pkg)$/i },
   { id: "linux-x64", label: "Linux x64", patterns: [/\.appimage$/i, /\.deb$/i, /\.rpm$/i, /linux/i], installer: /\.(appimage|deb|rpm)$/i }
 ];
+const DESKTOP_DIRECTORY = /(?:^|[._-])(?:apps?|desktop|client|electron|tauri|gui|shell|renderer)(?:$|[._-])/i;
 
 function isCompatibleArchitecture(name, targetId) {
   if (!targetId.endsWith("-x64")) return true;
@@ -13,59 +14,67 @@ function isCompatibleArchitecture(name, targetId) {
 
 function architectureScore(name, targetId) {
   if (targetId === "macos-universal" && /universal/i.test(name)) return 60;
-  if (/(?:x86_64|x64|amd64)/i.test(name)) return 40;
+  if (/(?:x86_64|x64|amd64)/i.test(name)) return 50;
   if (/(?:arm64|aarch64)/i.test(name)) return 30;
-  return 10;
+  // 不带架构标记的桌面安装包按惯例是 x64，任何 Mac 都能运行，所以排在仅 arm64 的构建之前
+  return targetId === "macos-universal" ? 40 : 10;
+}
+
+// Windows 的 .exe 常见 setup 与 portable 两种：安装器优先，便携版靠后
+function packagingScore(name) {
+  if (/portable/i.test(name)) return -20;
+  return /(?:^|[._-])(?:setup|install(?:er)?)(?:[._-]|$)/i.test(name) ? 20 : 0;
 }
 
 function packagingScript(scripts, pattern) {
   return Object.entries(scripts).find(([, command]) => typeof command === "string" && pattern.test(command))?.[0] ?? null;
 }
 
-function suggestedNpmBuildCommand(manifest, suggestedPackager) {
+function within(directory, path) {
+  return directory ? `${directory}/${path}` : path;
+}
+
+function changeDirectory(directory) {
+  return directory ? `cd ${directory} && ` : "";
+}
+
+function suggestedNpmBuildCommand(manifest, suggestedPackager, directory = "") {
   const scripts = manifest.scripts ?? {};
   const packagerScript = suggestedPackager === "electron-builder"
     ? packagingScript(scripts, /(?:^|\s)electron-builder(?:\s|$)/)
     : suggestedPackager === "electron-forge"
       ? packagingScript(scripts, /(?:^|\s)electron-forge(?:\s|$)/)
       : null;
-  if (packagerScript) return `npm ci && npm run ${packagerScript}`;
-  return scripts.dist
-    ? "npm ci && npm run dist"
-    : scripts.make
-      ? "npm ci && npm run make"
-      : scripts.package
-        ? "npm ci && npm run package"
-        : scripts.build
-          ? "npm ci && npm run build"
-          : null;
+  const script = packagerScript ?? ["dist", "make", "package", "build"].find((name) => scripts[name]);
+  return script ? `npm ci && ${changeDirectory(directory)}npm run ${script}` : null;
 }
 
-function packageJsonDetails(content) {
+function packageJsonDetails(content, directory = "") {
+  let manifest;
   try {
-    const manifest = JSON.parse(content);
-    const dependencies = { ...manifest.dependencies, ...manifest.devDependencies };
-    const names = Object.keys(dependencies);
-    const suggestedPackager = names.includes("electron-builder")
-      ? "electron-builder"
-      : names.includes("@electron-forge/cli")
-        ? "electron-forge"
-        : null;
-    const suggestedBuildCommand = suggestedNpmBuildCommand(manifest, suggestedPackager);
-    if (names.includes("electron") || names.includes("electron-builder") || names.includes("@electron-forge/cli")) {
-      return {
-        kind: "electron",
-        strategy: "electron",
-        evidence: "package.json declares Electron tooling",
-        artifactDirectories: ["dist", "out"],
-        ...(suggestedPackager ? { suggestedPackager } : {}),
-        suggestedBuildCommand
-      };
-    }
-    return { kind: "node", strategy: "node", evidence: "package.json found" };
+    manifest = JSON.parse(content);
   } catch {
     return { kind: "node", strategy: "node", evidence: "package.json found but could not be parsed" };
   }
+  const dependencies = { ...manifest.dependencies, ...manifest.devDependencies };
+  const names = Object.keys(dependencies);
+  const suggestedPackager = names.includes("electron-builder")
+    ? "electron-builder"
+    : names.includes("@electron-forge/cli")
+      ? "electron-forge"
+      : null;
+  if (names.includes("electron") || names.includes("electron-builder") || names.includes("@electron-forge/cli")) {
+    return {
+      kind: "electron",
+      strategy: "electron",
+      evidence: directory ? `${directory}/package.json declares Electron tooling` : "package.json declares Electron tooling",
+      ...(directory ? { directory } : {}),
+      artifactDirectories: ["dist", "out"].map((path) => within(directory, path)),
+      ...(suggestedPackager ? { suggestedPackager } : {}),
+      suggestedBuildCommand: suggestedNpmBuildCommand(manifest, suggestedPackager, directory)
+    };
+  }
+  return { kind: "node", strategy: "node", evidence: "package.json found" };
 }
 
 function tauriPackagerHint(content) {
@@ -77,6 +86,19 @@ function tauriPackagerHint(content) {
   } catch {
     return null;
   }
+}
+
+function tauriDetails(packageRoot, packageJsonContent, configPath) {
+  const suggestedPackager = tauriPackagerHint(packageJsonContent ?? "");
+  return {
+    kind: "tauri",
+    strategy: "tauri",
+    evidence: `${configPath} found`,
+    ...(packageRoot ? { directory: packageRoot } : {}),
+    artifactDirectories: [within(packageRoot, "src-tauri/target/release/bundle")],
+    ...(suggestedPackager ? { suggestedPackager } : {}),
+    suggestedBuildCommand: `npm ci && ${changeDirectory(packageRoot)}npm run tauri -- build`
+  };
 }
 
 const PYTHON_PACKAGER_HINTS = [
@@ -121,21 +143,59 @@ function pythonDetails(contents) {
   return base;
 }
 
-export function detectProject(files) {
+export function isIgnoredProjectDirectory(name) {
+  return name === "node_modules" || name === "vendor" || name.startsWith(".");
+}
+
+// 判断仓库树或本地目录里的路径是否是值得额外读取的嵌套桌面应用清单（monorepo 的子包）
+export function isNestedDesktopManifestPath(path) {
+  const segments = path.split("/");
+  if (segments.length < 2 || segments.length > 4 || segments.slice(0, -1).some(isIgnoredProjectDirectory)) return false;
+  const name = segments.at(-1);
+  if (name === "package.json") return true;
+  return (name === "tauri.conf.json" || name === "tauri.conf.json5") && segments.at(-2) === "src-tauri";
+}
+
+// 嵌套清单的读取顺序：Tauri 配置和名字像桌面应用的目录优先，让有限的额外 API 请求先落在最可能的候选上
+export function rankNestedDesktopManifests(paths) {
+  const rank = (path) => {
+    const segments = path.split("/");
+    const priority = (segments.at(-1).startsWith("tauri.conf.json") ? 0 : 1)
+      + (segments.slice(0, -1).some((segment) => DESKTOP_DIRECTORY.test(segment)) ? 0 : 1);
+    return [priority, segments.length, path];
+  };
+  return [...new Set(paths.filter(isNestedDesktopManifestPath))].sort((left, right) => {
+    const [leftPriority, leftDepth] = rank(left);
+    const [rightPriority, rightDepth] = rank(right);
+    return leftPriority - rightPriority || leftDepth - rightDepth || left.localeCompare(right);
+  });
+}
+
+function nestedDesktopCandidates(files) {
+  const byPath = new Map(files.map((file) => [file.path, file]));
+  const candidates = [];
+  for (const file of files) {
+    if (isRootProjectFile(file.path)) continue;
+    if (/\/src-tauri\/tauri\.conf\.json5?$/.test(file.path)) {
+      const packageRoot = file.path.slice(0, file.path.indexOf("/src-tauri/"));
+      if (!packageRoot) continue;
+      candidates.push(tauriDetails(packageRoot, byPath.get(`${packageRoot}/package.json`)?.content, file.path));
+      continue;
+    }
+    if (!file.path.endsWith("/package.json")) continue;
+    const details = packageJsonDetails(file.content, file.path.slice(0, file.path.lastIndexOf("/")));
+    if (details.kind === "electron") candidates.push(details);
+  }
+  return candidates.sort((left, right) => String(left.directory).split("/").length - String(right.directory).split("/").length
+    || String(left.directory).localeCompare(String(right.directory)));
+}
+
+function detectRootProject(files) {
   const paths = new Set(files.map((file) => file.path));
   const file = (path) => files.find((item) => item.path === path);
   if (paths.has("src-tauri/tauri.conf.json") || paths.has("src-tauri/tauri.conf.json5")) {
-    const packageJsonContent = file("package.json")?.content ?? "";
-    const suggestedPackager = paths.has("package.json") ? tauriPackagerHint(packageJsonContent) : null;
-    const suggestedBuildCommand = "npm ci && npm run tauri -- build";
-    return {
-      kind: "tauri",
-      strategy: "tauri",
-      evidence: "Tauri configuration found",
-      artifactDirectories: ["src-tauri/target/release/bundle"],
-      ...(suggestedPackager ? { suggestedPackager } : {}),
-      suggestedBuildCommand
-    };
+    const configPath = paths.has("src-tauri/tauri.conf.json") ? "src-tauri/tauri.conf.json" : "src-tauri/tauri.conf.json5";
+    return tauriDetails("", file("package.json")?.content, configPath);
   }
   if (paths.has("package.json")) return packageJsonDetails(file("package.json")?.content ?? "");
   if (paths.has("go.mod")) return { kind: "go", strategy: "go-native", evidence: "go.mod found" };
@@ -156,17 +216,27 @@ export function detectProject(files) {
   return { kind: "unknown", strategy: "manual", evidence: "No supported root manifest found" };
 }
 
+// 根项目的清单：仓库根目录下的文件，加上根项目自己的 Tauri 配置
+function isRootProjectFile(path) {
+  return !path.includes("/") || /^src-tauri\/tauri\.conf\.json5?$/.test(path);
+}
+
+export function detectProject(files) {
+  const root = detectRootProject(files.filter((file) => isRootProjectFile(file.path)));
+  // 根目录看不出桌面应用时（monorepo 很常见）才到子包里找，而且必须恰好有一个候选才采信
+  if (root.kind !== "node" && root.kind !== "unknown") return root;
+  const candidates = nestedDesktopCandidates(files);
+  return candidates.length === 1 ? candidates[0] : root;
+}
+
 export function classifyTargets(releaseAssets, project) {
   return TARGETS.map((target) => {
     const { patterns, installer, ...identity } = target;
+    const score = (asset) => (installer.test(asset.name) ? 100 : 0) + packagingScore(asset.name) + architectureScore(asset.name, target.id);
     const matchingAssets = releaseAssets
       .filter((asset) => patterns.some((pattern) => pattern.test(asset.name)))
       .filter((asset) => isCompatibleArchitecture(asset.name, target.id))
-      .sort((left, right) => {
-        const leftScore = (installer.test(left.name) ? 100 : 0) + architectureScore(left.name, target.id);
-        const rightScore = (installer.test(right.name) ? 100 : 0) + architectureScore(right.name, target.id);
-        return rightScore - leftScore || left.name.localeCompare(right.name);
-      });
+      .sort((left, right) => score(right) - score(left) || left.name.localeCompare(right.name));
     if (matchingAssets.length) {
       const selectedAsset = matchingAssets[0];
       const artifact = installer.test(selectedAsset.name) ? "installer" : "release-asset";

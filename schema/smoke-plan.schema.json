@@ -23,7 +23,7 @@
       "additionalProperties": false,
       "required": ["name"],
       "properties": {
-        "name": { "enum": ["artifacts.json", "build-artifacts.json"] },
+        "name": { "enum": ["artifacts.json", "build-artifacts.json", "bundle-manifest.json"] },
         "build": { "type": "object" },
         "provenance": { "type": "object" }
       }

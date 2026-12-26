@@ -16,7 +16,7 @@ GITHUB_TOKEN=github_pat_xxx installermarker https://github.com/exelban/stats --r
 cat stats-recipe.json
 ```
 
-输出示例：
+输出示例（数值来自一次真实运行，上游发新版本后会变化）：
 ```json
 {
   "schemaVersion": 1,
@@ -106,17 +106,41 @@ installermarker validate stats-recipe.json --format json
       "path": "/build/command",
       "message": "Build command still needs review.",
       "blocks": ["build"]
+    },
+    {
+      "severity": "warning",
+      "code": "materialization-unavailable",
+      "path": "/targets/0/packaging",
+      "message": "This target still needs a packaging strategy.",
+      "blocks": []
+    },
+    {
+      "severity": "warning",
+      "code": "materialization-unavailable",
+      "path": "/targets/2/packaging",
+      "message": "This target still needs a packaging strategy.",
+      "blocks": []
     }
   ]
 }
 ```
 
+（完整输出还包含 `diagnostics` 字段，它是 `errors` 与 `warnings` 的合集，这里省略。）
+
 **说明**：
 - `readyForMaterialize: true` 表示可以物化安装包
 - `readyForBuild: false` 表示构建流程还需要确认 TODO 字段
-- `warnings` 中的 TODO 不会阻止物化，但建议根据实际情况填写
+- `warnings` 中的 TODO 和“尚无打包策略”不会阻止物化，但建议根据实际情况填写；`validate --strict` 会把它们当作失败
 
 ### 步骤 3：物化安装包
+
+先预览下载计划（不联网下载，只校验配方）：
+
+```bash
+installermarker materialize stats-recipe.json --dry-run
+```
+
+确认无误后下载并校验：
 
 ```bash
 # 下载并验证安装包
@@ -126,11 +150,10 @@ installermarker materialize stats-recipe.json --output-dir ./artifacts
 
 输出示例：
 ```
-Materializing macos-universal: Stats.dmg
-Downloaded 7.5 MB in 12.3s
-Verified SHA-256: a22f75a04d23e76c0404a5108f4ac9facec975460d764aae80295a63d771e05b
 Materialized 1 verified installer(s) in ./artifacts
 ```
+
+物化过程不打印进度；每个文件下载完成后都会校验大小和 SHA-256，任何一个文件不通过，整个目录都不会留下残缺文件。
 
 ### 步骤 4：验证物化结果
 
@@ -142,16 +165,13 @@ installermarker verify ./artifacts --format json
 输出示例：
 ```json
 {
-  "schemaVersion": 1,
-  "generatedAt": "2026-08-18T10:05:00.000Z",
   "valid": true,
+  "manifest": "artifacts.json",
   "source": {
     "repository": "https://github.com/exelban/stats",
     "commit": "39b5555fbd8ad5c513253a9076329571ca400b06",
     "license": "MIT"
   },
-  "manifest": "artifacts.json",
-  "artifactCount": 1,
   "artifacts": [
     {
       "platform": "macos-universal",
@@ -162,6 +182,8 @@ installermarker verify ./artifacts --format json
   ]
 }
 ```
+
+校验失败时命令不会输出 JSON，而是在 stderr 打印 `Verification failed: <原因>` 并以退出码 1 结束。
 
 ## 关键概念
 

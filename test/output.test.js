@@ -1,6 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatReport } from "../src/output.js";
+import { formatRecipe, formatReport } from "../src/output.js";
+
+test("recipe output follows the --output extension unless --format is explicit", () => {
+  const report = {
+    source: { url: "https://github.com/acme/widget", defaultBranch: "main", commitSha: "a".repeat(40) },
+    application: { name: "widget" },
+    analysis: { project: { strategy: "manual" } },
+    targets: []
+  };
+  assert.equal(JSON.parse(formatRecipe(report, "text")).schemaVersion, 1);
+  assert.equal(JSON.parse(formatRecipe(report, "text", { outputPath: "recipe.json" })).schemaVersion, 1);
+  assert.match(formatRecipe(report, "text", { outputPath: "recipe.yaml" }), /^schemaVersion: 1\n/);
+  assert.match(formatRecipe(report, "yaml", { outputPath: "recipe.json" }), /^schemaVersion: 1\n/);
+  assert.equal(JSON.parse(formatRecipe(report, "json", { outputPath: "recipe.yaml" })).schemaVersion, 1);
+});
 
 test("text reports include dependency risk scan findings", () => {
   const report = {

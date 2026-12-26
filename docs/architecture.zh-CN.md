@@ -15,7 +15,17 @@ GitHub URL -> 只读分析 -> 评估结果与配方 -> 经审核的构建请求
 本地项目目录 -> 识别项目与打包命令 -> 当前宿主机构建 -> 收集分发文件 -> package-manifest.json
 ```
 
-`installermarker package` 是日常使用入口。它不要求先生成 GitHub recipe，也不执行签名、扫描或发布门禁；只在当前机器上运行项目已有的打包命令，并收集常见安装包或压缩包。
+多平台打包与分发主流程是：
+
+```text
+GitHub URL -> pack（上游 Release 安装包 + GitHub Actions 构建）-> 已校验的安装包集合 -> publish -> GitHub Release
+```
+
+`installermarker package` 是本机项目的日常使用入口。它不要求先生成 GitHub recipe，也不执行签名、扫描或发布门禁；只在当前机器上运行项目已有的打包命令，并收集常见安装包或压缩包。
+
+`installermarker pack` 是打包他人项目的入口。它复用只读分析，然后为每个平台二选一：通过 GitHub CLI 下载带 digest 的上游安装包，或在 GitHub Actions 中构建——把一个只含生成 workflow 的临时 commit 推送到用户 fork 的分支上；产物在本地校验后组装成一个目录，其中包含 `bundle-manifest.json`、每个平台一个子目录，以及 `SHA256SUMS`。
+
+`installermarker publish` 是第一个具有外部副作用的命令。它通过用户自己的 GitHub CLI 登录（InstallerMarker 不读取也不保存该凭据），把校验过的安装包集合或产物目录上传为 GitHub Release。它必须带 `--yes` 才执行，默认只创建草稿，通过 API 逐个核对上传资产的大小和 digest，只有加 `--public` 才对外公开。详见[打包与分发说明](pack.zh-CN.md)。
 
 当前 CLI 已实现只读发现、固定 commit 的配方、已有安装包的受限 Worker，以及 Electron/Tauri 和经审核人配置的 Go/Rust/Python 原生打包源码构建 Worker。发现阶段先将默认分支解析成不可变 commit，再通过 GitHub REST API 获取该 commit 对应的文件树、允许读取的标准清单文件、受支持清单中的声明式依赖清单、从文件树检测到的锁文件存在性、小型依赖风险扫描，以及最新 Release。落盘阶段只能下载该仓库公开 GitHub Releases 中、已经固定摘要的安装包；安装包和目标仓库中的任何指令都不会被作为命令执行。
 
