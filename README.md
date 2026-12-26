@@ -29,7 +29,7 @@ Requires Node.js 20 or later.
 Install the current GitHub Release package:
 
 ```bash
-npm install --global https://github.com/lawushanshan/installermarker/releases/download/v0.2.8/installermarker-0.2.8.tgz
+npm install --global https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz
 ```
 
 Check the installed CLI version with `installermarker --version`. Once npm publishing is enabled, the same commands can also be run with `npx installermarker`.
@@ -37,12 +37,12 @@ Check the installed CLI version with `installermarker --version`. Once npm publi
 To verify the downloaded release before installing it locally:
 
 ```bash
-curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.2.8/installermarker-0.2.8.tgz
-curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.2.8/installermarker-0.2.8.tgz.sha256
-sha256sum -c installermarker-0.2.8.tgz.sha256 # Linux
-shasum -a 256 -c installermarker-0.2.8.tgz.sha256 # macOS
-gh attestation verify ./installermarker-0.2.8.tgz --repo lawushanshan/installermarker
-npm install --global ./installermarker-0.2.8.tgz
+curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz
+curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz.sha256
+sha256sum -c installermarker-0.3.0.tgz.sha256 # Linux
+shasum -a 256 -c installermarker-0.3.0.tgz.sha256 # macOS
+gh attestation verify ./installermarker-0.3.0.tgz --repo lawushanshan/installermarker
+npm install --global ./installermarker-0.3.0.tgz
 ```
 
 ```bash

@@ -66,7 +66,7 @@
 
 ```bash
 # 1. 安装 installermarker（安装方式与主 README 的“快速开始”一致；npm 发布前从 GitHub Release 安装）
-npm install --global https://github.com/lawushanshan/installermarker/releases/download/v0.2.8/installermarker-0.2.8.tgz
+npm install --global https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz
 
 # 2. 设置 GitHub Token（公开仓库可以省略，设置后 API 限额更高）
 export GITHUB_TOKEN=github_pat_xxxxx

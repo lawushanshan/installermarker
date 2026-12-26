@@ -4,6 +4,8 @@ All notable changes to InstallerMarker are documented here. Versions follow Sema
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-26
+
 - Added a `pack` command that turns a GitHub repository into a verified Windows, macOS, and Linux installer bundle. It reuses digest-pinned upstream release installers and builds the remaining platforms on GitHub Actions through a temporary, read-only workflow pushed to the user's fork. macOS builds are universal (`--universal` for Electron Builder, `--arch universal` for Electron Forge, `--target universal-apple-darwin` for Tauri), and the collector refuses or skips installers whose file name declares another architecture. It uses only packager build scripts as the project's build command, searches the output directory configured in `package.json` first, and never collects unpacked application directories.
 - Added a `publish` command that uploads a verified bundle or artifact directory to a GitHub Release as a draft, compares every uploaded asset's size and SHA-256 digest with the local file, and publishes the release only with `--public`. It refuses a tag that already points at another commit, and it is the first command with external side effects, requiring `--yes`.
 - Added `schema/bundle-manifest.schema.json`; `verify`, `sbom`, and the plan commands now accept multi-platform bundle directories.
