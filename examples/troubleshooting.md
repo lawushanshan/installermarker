@@ -8,6 +8,7 @@
 - [网络问题](#网络问题)
 - [配方问题](#配方问题)
 - [物化问题](#物化问题)
+- [打包与发布问题](#打包与发布问题)
 - [验证问题](#验证问题)
 - [调试技巧](#调试技巧)
 
@@ -241,6 +242,66 @@ installermarker https://github.com/owner/repo --recipe --format json -o recipe.j
 # 换一个新的输出目录，或确认旧文件不再需要后清空
 installermarker materialize recipe.json --output-dir artifacts-v2
 ```
+
+---
+
+## 打包与发布问题
+
+`pack` 把构建交给 GitHub Actions，自己只负责准备、等待、下载和校验，所以这一类报错多数指向 fork 上的某一次运行。等待期间它会在 stderr 上打印 fork 名称和运行页面的链接。
+
+### 错误：No workflow run started for branch installermarker-pack-… 
+
+**原因**：fork 上的 GitHub Actions 没有开启。`pack` 会尝试开启，但账号或组织策略可能不允许。
+
+**解决方案**：打开报错里给出的 `https://github.com/<fork>/actions` 页面手动开启，然后重新运行。
+
+### 错误：Could not reach GitHub while waiting for the build in …
+
+**原因**：连续多轮都联系不上 GitHub（默认容忍 5 轮）。**远端的构建不受影响**，报错里给出了运行页面的链接。
+
+**解决方案**：网络恢复后重新运行 `pack`。上一次运行的产物会保留 7 天，可以在运行页面的 Artifacts 区域手动下载。
+
+### 错误：Building <platform> failed in <fork>: <链接>
+
+**原因**：项目自己的构建在 runner 上失败了。报错末尾附有失败日志的最后几行。
+
+**解决方案**：
+
+```bash
+# 1. 打开报错里的链接查看完整日志；--keep-branch 可以保留临时分支用于排查
+installermarker pack <url> --keep-branch
+
+# 2. 项目的构建脚本需要特殊参数时，用自己的命令覆盖
+installermarker pack <url> --command "npm ci && npm run build:linux" --artifact-dir dist
+```
+
+macOS runner 有时会排队十几分钟才开始，这是 GitHub 的容量问题，不是构建失败；需要更长等待时用 `--timeout-minutes` 调整。
+
+### 错误：Downloading … did not finish within … on this network
+
+**原因**：构建产物（每个平台常有 60–200 MB）在当前网络上下载过慢。Actions 产物存放在 Azure 存储上，部分网络对它的限速比 GitHub 的其他主机严重得多，使用代理也不一定有帮助。
+
+**解决方案**：
+
+```bash
+# 1. 调大下载超时（默认 600000ms），让它慢慢下完
+INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS=7200000 installermarker pack <url>
+
+# 2. 网络需要代理时设置 HTTPS_PROXY，gh 会读取它
+HTTPS_PROXY=http://127.0.0.1:7890 installermarker pack <url>
+```
+
+### 错误：Tag … already exists in … and points to …, not to the packaged commit …
+
+**原因**：`--release-tag` 指定的标签在目标仓库里已经存在，并且指向另一个 commit。GitHub 会忽略 `--target`，Release 会挂到那个 commit 上，与安装包的来源对不上。在 fork 上沿用上游的标签名（如 `v1.2.3`）时最常见。
+
+**解决方案**：换一个标签名，例如 `v1.2.3-repack`。
+
+### 错误：A published release … already exists
+
+**原因**：同名标签的 Release 已经公开。`publish` 永远不修改已公开的 Release。
+
+**解决方案**：换一个 `--release-tag`，或者先在 GitHub 上删除那个 Release。
 
 ---
 

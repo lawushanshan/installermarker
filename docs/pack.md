@@ -88,9 +88,9 @@ Go, Rust, and Python projects therefore still need an explicit `--command`. One-
 - After uploading, InstallerMarker reads the release back through the API and compares every asset's size and SHA-256 digest with the local file. A mismatch fails the command.
 - The tag points at the commit that was actually built, so `--repo` must be a repository that contains that commit: the source repository or a fork of it. If a tag with that name already exists and points at a different commit, `publish` refuses and asks for another `--release-tag`. A fork carries the upstream tags, so reusing an upstream tag name such as `v1.2.3` on a fork usually needs a distinct name such as `v1.2.3-repack`.
 
-The release contains the installers, any build-produced SBOM documents, the manifests (`bundle-manifest.json` plus one manifest per platform), and a `SHA256SUMS` file. The default release notes list every installer with its SHA-256; pass `--notes-file` to replace them and `--title` to change the title.
+The release contains the installers, any build-produced SBOM documents, the manifests (`bundle-manifest.json` plus one manifest per platform), and a `SHA256SUMS` file. The release's `SHA256SUMS` lists the flat release assets, so it differs from the file of that name in the bundle directory, which uses the bundle's paths. The default release notes list every installer with its SHA-256; pass `--notes-file` to replace them and `--title` to change the title.
 
-Re-running `publish` against an existing draft only uploads assets that are missing, and refuses to touch an asset whose content differs. A release that is already public is never modified.
+Re-running `publish` against an existing draft only uploads assets that are missing, and refuses to touch an asset whose content differs. A draft does not create the git tag; the tag is created when the release is published with `--public`. A release that is already public is never modified.
 
 ## Proxies and private repositories
 

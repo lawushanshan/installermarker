@@ -90,9 +90,9 @@ Linux 构建使用 `ubuntu-24.04` runner，而不是 `ubuntu-latest`。rpm 4.20 
 - 上传后，InstallerMarker 通过 API 读回 Release，把每个资产的大小和 SHA-256 digest 与本地文件比对，不一致即失败。
 - 标签指向实际构建的 commit，所以 `--repo` 必须是包含该 commit 的仓库：源仓库或它的 fork。如果同名标签已经存在且指向别的 commit，`publish` 会拒绝并要求换一个 `--release-tag`。fork 里带着上游的全部标签，所以在 fork 上沿用上游的标签名（如 `v1.2.3`）通常需要换个名字，例如 `v1.2.3-repack`。
 
-Release 包含安装包、构建产出的 SBOM 文档、清单文件（`bundle-manifest.json` 和每个平台各自的清单）以及 `SHA256SUMS`。默认的 Release Notes 列出每个安装包及其 SHA-256；`--notes-file` 可以替换它，`--title` 可以修改标题。
+Release 包含安装包、构建产出的 SBOM 文档、清单文件（`bundle-manifest.json` 和每个平台各自的清单）以及 `SHA256SUMS`。Release 里的 `SHA256SUMS` 列出的是 Release 中的平铺资产，所以它和产物目录里的同名文件内容不同——后者使用的是产物目录里的相对路径。默认的 Release Notes 列出每个安装包及其 SHA-256；`--notes-file` 可以替换它，`--title` 可以修改标题。
 
-对已有草稿重复运行 `publish` 只上传缺失的资产，内容不同的同名资产会被拒绝。已经公开的 Release 永远不会被修改。
+对已有草稿重复运行 `publish` 只上传缺失的资产，内容不同的同名资产会被拒绝。草稿不会创建 git 标签，标签在用 `--public` 公开时才创建并指向所构建的 commit。已经公开的 Release 永远不会被修改。
 
 ## 代理与私有仓库
 

@@ -1,6 +1,6 @@
 # 打包与分发示例
 
-本示例把一个开源项目打包成安装包集合，并发布成 GitHub Release。所有命令输出都来自真实运行（[exelban/stats](https://github.com/exelban/stats)，v3.1.5）；`publish --yes` 之后的输出是命令的固定格式，尚未在本机实际发布过。
+本示例把一个开源项目打包成安装包集合，并发布成 GitHub Release。所有命令输出都来自真实运行（[exelban/stats](https://github.com/exelban/stats)，v3.1.5）；步骤 5 的输出格式来自另一次真实的草稿发布（发布后已删除），资产名和哈希换成了本示例的值。
 
 ## 前提
 
@@ -94,13 +94,18 @@ installermarker publish dist/stats --repo your-name/your-repo --release-tag v3.1
 ```
 
 ```
-Created draft release v3.1.5-repack in your-name/your-repo: <Release 页面链接>
+Created draft release v3.1.5-repack in your-name/your-repo: <草稿 Release 页面链接>
 Assets:
-  <每个资产的文件名和 SHA-256>
+  Stats.dmg  sha256:b4fb5f7a64ecb3e990d7b3158eb274acd113f0644c81babbb596b3a371cd6990
+  macos-universal.artifacts.json  sha256:a798df321cb8e444982319411a9dd7da329bc006526040234d97ca6ebc2eca82
+  bundle-manifest.json  sha256:d2395aa31beb787ab793e06d884e5ad6323d4ec9454ea86006b2f63d78fb0db5
+  SHA256SUMS  sha256:<Release 校验和文件的哈希>
 The release is a draft. Run again with --public to publish it.
 ```
 
-草稿只有你能看到。`publish` 会上传文件，再通过 GitHub API 读回每个资产的大小和 digest，与本地 SHA-256 不一致就报错。
+草稿只有你能看到。`publish` 会上传文件，再通过 GitHub API 读回每个资产的大小和 digest，与本地 SHA-256 不一致就报错。对同一个草稿重复运行是安全的：已经存在且内容一致的资产会跳过。
+
+Release 里的 `SHA256SUMS` 列出的是 Release 中的平铺资产，所以它和产物目录里同名文件的内容不同。草稿不会创建 git 标签，标签在 `--public` 公开时才指向所构建的 commit。
 
 ## 步骤 6：对外公开
 
