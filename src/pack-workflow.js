@@ -38,6 +38,14 @@ export function createPackWorkflow({ targets, build, source, startedAt }) {
   if (build.needsNode) {
     steps.push({ uses: ACTIONS.setupNode, with: { "node-version": "22", ...(build.nodeCache ? { cache: build.nodeCache } : {}) } });
   }
+  if (build.packager === "electron-builder") {
+    // rpm 等格式依赖 Ubuntu 镜像默认没有的打包工具
+    steps.push({
+      name: "Install Linux packaging prerequisites",
+      if: "matrix.target == 'linux-x64'",
+      run: "sudo apt-get update\nsudo apt-get install --yes rpm libarchive-tools"
+    });
+  }
   if (build.tauri) {
     steps.push({
       name: "Install Linux desktop build prerequisites",

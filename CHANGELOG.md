@@ -12,6 +12,7 @@ All notable changes to InstallerMarker are documented here. Versions follow Sema
 - `--recipe` now writes JSON unless `--format yaml` is given or the `--output` file ends in `.yaml` or `.yml`, so `.json` output files no longer receive YAML.
 - GitHub API requests retry transient failures such as terminated connections, rate limits, and server errors up to twice and report the underlying cause.
 - `pack` downloads upstream installers through the GitHub CLI, which honors `HTTPS_PROXY` and the user's existing login; the built-in downloader remains the fallback when the CLI is not installed.
+- `pack` reports progress on stderr and retries transient network failures while forking, waiting for the workflow run, and downloading artifacts. The temporary build never publishes: scripts that publish elsewhere are skipped, Electron Builder scripts get `--publish never`, and the Ubuntu runner installs `rpm` and `libarchive-tools` for `.rpm` packages.
 - Rewrote the usage examples so their output matches the CLI, pinned the example workflow actions to commits, and corrected troubleshooting advice that would have weakened integrity checks.
 - Added the [pack and distribute guide](docs/pack.md) in English and Chinese.
 - Added a plan-only `release-plan` command that composes verification, SBOM, smoke-test, artifact-scan, and signing gates for verified artifact directories.

@@ -66,7 +66,11 @@ workflow 执行的是目标项目自己的打包命令。这条命令会执行�
 | Tauri | `npm run tauri -- build`，并在 Ubuntu runner 上安装 Linux WebKit 依赖 |
 | 其他项目 | 你通过 `--command` 传入的命令；输出目录未被检测到时再加 `--artifact-dir` |
 
-辅助脚本不会被选作构建命令：例如 `postinstall` 里的 `electron-builder install-app-deps`，因为它不产出安装包。
+辅助脚本不会被选作构建命令：例如 `postinstall` 里的 `electron-builder install-app-deps`，因为它不产出安装包。要求发布到别处的脚本（`--publish always`、`--publish=onTagOrDraft`）同样会被跳过。对于直接调用 Electron Builder 的脚本，会追加 `--publish never`：在 CI 环境里 electron-builder 默认会尝试把产物发布到已有的草稿 Release，没有令牌时整个构建以失败告终。
+
+Ubuntu runner 上构建 Electron Builder 项目前会先安装 `rpm` 和 `libarchive-tools`，GitHub 的镜像里没有打 `.rpm` 包所需的工具。
+
+构建进行期间，`pack` 会在 stderr 上报告进展：使用的 fork、workflow 运行页面的链接、每一次下载。创建 fork、等待运行、下载产物的过程中遇到瞬时网络错误会自动重试，中断的下载会从空目录重新开始。macOS runner 可能排队很久，默认等待时间是 60 分钟（`--timeout-minutes`）。
 
 安装包先从项目在 `package.json` 里配置的输出目录（`build.directories.output`）收集，再找 `dist` 和 `out`。解包后的应用目录（`*-unpacked`）会被跳过，里面的 `.exe` 是程序本体而不是安装包。
 

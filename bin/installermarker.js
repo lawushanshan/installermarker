@@ -214,7 +214,9 @@ async function main() {
         outputDir: options.outputDir,
         dryRun: options.dryRun,
         keepBranch: options.keepBranch,
-        timeoutMinutes: options.timeoutMinutes
+        timeoutMinutes: options.timeoutMinutes,
+        // 进度写到 stderr，stdout 上只保留结果，--json 输出才能保持可解析
+        progress: (message) => console.error(message)
       });
       if (options.dryRun) {
         console.log(formatPackPlan(result.plan, options.format));

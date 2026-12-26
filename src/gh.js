@@ -15,6 +15,12 @@ function notFound(error) {
   return /HTTP 404/.test(error?.message ?? "");
 }
 
+// gh 的网络类错误：握手超时、连接被重置等。重试即可恢复，不该让一次失败的轮询中断整个流程
+export function isTransientNetworkError(error) {
+  const text = `${error?.message ?? ""}\n${error?.stderr ?? ""}`;
+  return /TLS handshake timeout|context deadline exceeded|i\/o timeout|connection (?:reset|refused|closed)|unexpected EOF|dial tcp|no such host|proxyconnect|Failed to connect to|Client\.Timeout|net\/http: request canceled/i.test(text);
+}
+
 async function gh(args, { run = runProcess, cwd } = {}) {
   try {
     return await run("gh", args, { capture: true, cwd });

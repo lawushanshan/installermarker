@@ -49,8 +49,14 @@ test("packager scripts that do not build installers are never chosen as the buil
   assert.equal(project.suggestedBuildCommand, "npm ci && npm run dist");
   assert.equal(project.directPackagerScript, undefined);
 
+  // 显式要求发布到别处的脚本不能用：构建流程不发布任何东西
   project = detect({ devDependencies: { "electron-builder": "^24.0.0" }, scripts: { release: "electron-builder --publish always", dist: "npm run compile && electron-builder -m" } });
-  assert.equal(project.suggestedBuildCommand, "npm ci && npm run release");
+  assert.equal(project.suggestedBuildCommand, "npm ci && npm run dist");
+  project = detect({ devDependencies: { "electron-builder": "^24.0.0" }, scripts: { release: "electron-builder --publish=onTagOrDraft", dist: "vite build" } });
+  assert.equal(project.suggestedBuildCommand, "npm ci && npm run dist");
+  assert.equal(project.directPackagerScript, undefined);
+  project = detect({ devDependencies: { "electron-builder": "^24.0.0" }, scripts: { dist: "electron-builder --publish never" } });
+  assert.equal(project.directPackagerScript, true);
 
   // electron-forge 只有 make 产出安装包，package 只是解包
   project = detect({ devDependencies: { "@electron-forge/cli": "^7.0.0" }, scripts: { package: "electron-forge package", make: "electron-forge make" } });

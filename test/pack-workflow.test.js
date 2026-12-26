@@ -101,6 +101,15 @@ test("the macOS matrix entry carries its own universal command, directories, and
   assert.ok(parsed.jobs.build.steps.indexOf(rust) < parsed.jobs.build.steps.findIndex((step) => step.name === "Build"), "Rust targets are installed before the build");
 });
 
+test("electron-builder builds install the Linux packaging tools; other builders do not", () => {
+  const prerequisites = (overrides) => stepsFor(["linux-x64"], build({ directory: "", ...overrides })).find((step) => step.name === "Install Linux packaging prerequisites");
+  const step = prerequisites({ packager: "electron-builder" });
+  assert.equal(step.if, "matrix.target == 'linux-x64'");
+  assert.match(step.run, /apt-get install --yes rpm libarchive-tools/);
+  assert.equal(prerequisites({ packager: "electron-forge" }), undefined);
+  assert.equal(prerequisites({}), undefined);
+});
+
 test("tauri builds install Linux prerequisites and custom commands skip the Node setup", () => {
   const tauri = stepsFor(["linux-x64"], build({ strategy: "tauri", command: "npm ci && npm run tauri -- build", artifactDirectories: ["src-tauri/target/release/bundle"], directory: "", nodeCache: null, tauri: true }));
   assert.ok(tauri.some((step) => step.name === "Install Linux desktop build prerequisites"));

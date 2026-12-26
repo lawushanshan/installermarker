@@ -35,12 +35,19 @@ function changeDirectory(directory) {
 }
 
 // 脚本最后一条命令是否是打包器的“构建”调用，是的话才能作为构建脚本、也才能安全地在末尾追加参数（例如 --universal）。
-// electron-builder 不带子命令时默认就是 build，但 install-app-deps 之类的子命令不产出安装包；electron-forge 必须是 make
+// electron-builder 不带子命令时默认就是 build，但 install-app-deps 之类的子命令不产出安装包；electron-forge 必须是 make。
+// 显式要求发布到别处的脚本（--publish always 等）不能用：构建流程不发布任何东西，也没法可靠地覆盖它
+const EXTERNAL_PUBLISH = /(?:^|\s)--?(?:publish|p)[ =](?!never\b)\S+/i;
+
 function isPackagerBuild(command, packager) {
   if (typeof command !== "string") return false;
   const last = command.split(/&&|\|\||[;|]/).map((part) => part.trim()).filter(Boolean).at(-1)?.replace(/^(?:npx|npm exec)\s+/, "");
   const [name, ...args] = last?.split(/\s+/) ?? [];
-  if (packager === "electron-builder") return name === "electron-builder" && (args.length === 0 || args[0] === "build" || args[0].startsWith("-"));
+  if (packager === "electron-builder") {
+    return name === "electron-builder"
+      && (args.length === 0 || args[0] === "build" || args[0].startsWith("-"))
+      && !EXTERNAL_PUBLISH.test(args.join(" "));
+  }
   return packager === "electron-forge" && name === "electron-forge" && args[0] === "make";
 }
 

@@ -7,7 +7,7 @@ import { analyzeRepository } from "./analyze.js";
 import { runProcess } from "./build.js";
 import { hashFile } from "./file-hash.js";
 import { parseGitHubUrl } from "./github.js";
-import { ghApi, ghJson, ghText } from "./gh.js";
+import { ghApi, ghJson, ghText, isTransientNetworkError } from "./gh.js";
 import { materializeRecipe } from "./materialize.js";
 import { createPackWorkflow, formatPackWorkflow, packArtifactName, packJobName, PACK_BRANCH_PREFIX } from "./pack-workflow.js";
 import { createRecipe } from "./recipe.js";
@@ -19,6 +19,21 @@ const BUILD_STRATEGIES = new Set(["electron", "tauri", "go-native", "rust-native
 const NODE_PROJECTS = new Set(["electron", "tauri", "node"]);
 const FORK_REFERENCE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const EXPRESSION = /\$\{\{/;
+const RETRY_ATTEMPTS = 4;
+const RETRY_PAUSE_MS = 2000;
+const MAX_POLL_FAILURES = 5;
+
+// 只读或幂等的网络操作遇到瞬时错误时重试：构建在远端照常进行，本地一次轮询失败不该让整个流程作废
+async function withRetry(task, { sleep, attempts = RETRY_ATTEMPTS }) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await task();
+    } catch (error) {
+      if (attempt >= attempts - 1 || !isTransientNetworkError(error)) throw error;
+      await sleep(RETRY_PAUSE_MS * (attempt + 1));
+    }
+  }
+}
 
 async function pathExists(path) {
   try {
@@ -43,14 +58,21 @@ function createBuildSpec(project, { command, artifactDirectories, lockfiles }) {
       ? project.artifactDirectories
       : ["dist", "build", "out", "release"];
   let buildCommand = command;
+  let packager;
   if (!buildCommand) {
+    packager = project.suggestedPackager;
     if (project.kind === "electron") {
-      buildCommand = project.suggestedBuildCommand
-        ?? (project.suggestedPackager === "electron-forge"
-          ? "npm ci && npx electron-forge make"
-          : project.suggestedPackager === "electron-builder"
-            ? "npm ci && npx electron-builder --publish never"
-            : null);
+      if (project.suggestedBuildCommand) {
+        // CI 环境里 electron-builder 默认会把产物发布到已有的草稿 Release，没有令牌时整个构建以失败告终；
+        // 脚本以打包器本身结尾时，追加参数把发布显式关掉
+        buildCommand = project.directPackagerScript && packager === "electron-builder"
+          ? `${project.suggestedBuildCommand} -- --publish never`
+          : project.suggestedBuildCommand;
+      } else if (packager === "electron-forge") {
+        buildCommand = "npm ci && npx electron-forge make";
+      } else if (packager === "electron-builder") {
+        buildCommand = "npm ci && npx electron-builder --publish never";
+      }
     } else if (project.kind === "tauri") {
       buildCommand = project.suggestedBuildCommand;
     }
@@ -67,6 +89,7 @@ function createBuildSpec(project, { command, artifactDirectories, lockfiles }) {
     command: buildCommand,
     artifactDirectories: directories,
     ...(directory ? { directory } : {}),
+    ...(packager ? { packager } : {}),
     ...macBuildSpec(project, buildCommand, directories, command),
     needsNode: NODE_PROJECTS.has(project.kind) || /\b(?:npm|npx|yarn|pnpm|node)\b/.test(buildCommand),
     nodeCache: hasLockfile("package-lock.json") || hasLockfile("npm-shrinkwrap.json")
@@ -95,8 +118,10 @@ function macBuildSpec(project, buildCommand, directories, userCommand) {
   if (project.kind !== "electron") return {};
   if (buildCommand === "npm ci && npx electron-builder --publish never") return { macCommand: `${buildCommand} --universal` };
   if (buildCommand === "npm ci && npx electron-forge make") return { macCommand: `${buildCommand} --arch universal` };
-  if (project.directPackagerScript && buildCommand === project.suggestedBuildCommand) {
-    return { macCommand: `${buildCommand} -- ${project.suggestedPackager === "electron-forge" ? "--arch universal" : "--universal"}` };
+  if (project.directPackagerScript && buildCommand.startsWith(project.suggestedBuildCommand)) {
+    // npm 只把第一个 -- 之后的参数传给脚本，所以这里不再重复
+    const separator = buildCommand.includes(" -- ") ? " " : " -- ";
+    return { macCommand: `${buildCommand}${separator}${project.suggestedPackager === "electron-forge" ? "--arch universal" : "--universal"}` };
   }
   return {};
 }
@@ -136,7 +161,7 @@ export function createPackPlan(report, { source = "auto", command, artifactDirec
   };
 }
 
-async function resolveFork(repositoryUrl, requested, run) {
+async function resolveFork(repositoryUrl, requested, run, sleep) {
   const { owner, repository } = parseGitHubUrl(repositoryUrl);
   const upstream = `${owner}/${repository}`.toLowerCase();
   if (requested) {
@@ -147,8 +172,8 @@ async function resolveFork(repositoryUrl, requested, run) {
     }
     return candidate.full_name;
   }
-  // 在当前登录账号下取得（或创建）源仓库的 fork
-  const fork = await ghApi(`repos/${owner}/${repository}/forks`, { method: "POST", run });
+  // 在当前登录账号下取得（或创建）源仓库的 fork；对已存在的 fork，GitHub 直接返回它，所以可以安全重试
+  const fork = await withRetry(() => ghApi(`repos/${owner}/${repository}/forks`, { method: "POST", run }), { sleep });
   return fork.full_name;
 }
 
@@ -158,16 +183,17 @@ async function ensureForkReady(fork, run, sleep, attempts = 10) {
     try {
       return await ghApi(`repos/${fork}`, { run });
     } catch (error) {
-      if (attempt >= attempts || !/HTTP 404/.test(error.message)) throw error;
+      const waiting = /HTTP 404/.test(error.message) || isTransientNetworkError(error);
+      if (attempt >= attempts || !waiting) throw error;
       await sleep(2000);
     }
   }
 }
 
 // fork 上的 Actions 默认可能是关闭的；尽力开启，失败只记为警告
-async function enableActions(fork, run, warnings) {
+async function enableActions(fork, run, warnings, sleep) {
   try {
-    await ghApi(`repos/${fork}/actions/permissions`, { method: "PUT", body: { enabled: true }, run });
+    await withRetry(() => ghApi(`repos/${fork}/actions/permissions`, { method: "PUT", body: { enabled: true }, run }), { sleep });
   } catch (error) {
     warnings.push(`Could not enable GitHub Actions on ${fork}: ${error.message}`);
   }
@@ -194,12 +220,33 @@ async function pushWorkflow({ fork, baseTree, parent, workflow, branch, run }) {
   return commit.sha;
 }
 
-async function waitForRun({ fork, branch, head, timeoutMinutes, startupGraceMs, run, sleep, clock, pollMs }) {
+async function waitForRun({ fork, branch, head, timeoutMinutes, startupGraceMs, run, sleep, clock, pollMs, progress }) {
   const startedAt = clock();
   const deadline = timeoutMinutes * 60_000;
+  const listRuns = () => ghJson(["run", "list", "--repo", fork, "--branch", branch, "--limit", "5", "--json", "databaseId,status,conclusion,headSha"], { run });
+  let failures = 0;
+  let announced = false;
   for (;;) {
-    const runs = await ghJson(["run", "list", "--repo", fork, "--branch", branch, "--limit", "5", "--json", "databaseId,status,conclusion,headSha"], { run });
+    let runs;
+    try {
+      runs = await withRetry(listRuns, { sleep, attempts: 3 });
+      failures = 0;
+    } catch (error) {
+      if (!isTransientNetworkError(error)) throw error;
+      // 连续多轮都联系不上 GitHub 才放弃；远端的构建不受影响，所以把运行页面链接留给用户
+      failures += 1;
+      if (failures >= MAX_POLL_FAILURES) {
+        throw new Error(`Could not reach GitHub while waiting for the build in ${fork}: ${error.message} Check the network connection and run pack again. The workflow run may still be in progress: https://github.com/${fork}/actions`);
+      }
+      await sleep(pollMs);
+      continue;
+    }
     const match = runs.find((item) => String(item.headSha).toLowerCase() === head.toLowerCase());
+    if (match && !announced) {
+      // 构建动辄几分钟，runner 排队时更久：先把运行页面的链接告诉用户
+      announced = true;
+      progress(`Workflow run started: https://github.com/${fork}/actions/runs/${match.databaseId}`);
+    }
     if (match?.status === "completed") return match.databaseId;
     const elapsed = clock() - startedAt;
     if (!match && elapsed >= startupGraceMs) {
@@ -217,9 +264,9 @@ function lastLines(text, count = 12, width = 300) {
   return lines.length ? `\n--- last log lines ---\n${lines.join("\n")}` : "";
 }
 
-async function collectBuilds({ fork, runId, targets, destination, run }) {
+async function collectBuilds({ fork, runId, targets, destination, run, sleep, progress }) {
   const runUrl = `https://github.com/${fork}/actions/runs/${runId}`;
-  const { jobs } = await ghJson(["run", "view", String(runId), "--repo", fork, "--json", "jobs"], { run });
+  const { jobs } = await withRetry(() => ghJson(["run", "view", String(runId), "--repo", fork, "--json", "jobs"], { run }), { sleep });
   const failed = targets.filter((target) => jobs.find((job) => job.name === packJobName(target.platform))?.conclusion !== "success");
   if (failed.length) {
     let detail = "";
@@ -230,8 +277,14 @@ async function collectBuilds({ fork, runId, targets, destination, run }) {
     }
     throw new Error(`Building ${failed.map((target) => target.platform).join(", ")} failed in ${fork}: ${runUrl}.${detail}`);
   }
+  progress(`Downloading build artifacts for ${targets.map((target) => target.platform).join(", ")}`);
   for (const target of targets) {
-    await run("gh", ["run", "download", String(runId), "--repo", fork, "--name", packArtifactName(target.platform), "--dir", join(destination, target.platform)], { capture: true });
+    const directory = join(destination, target.platform);
+    // gh 不会覆盖已有文件，所以每次重试都从空目录开始
+    await withRetry(async () => {
+      await rm(directory, { recursive: true, force: true });
+      await ghText(["run", "download", String(runId), "--repo", fork, "--name", packArtifactName(target.platform), "--dir", directory], { run });
+    }, { sleep });
   }
 }
 
@@ -246,11 +299,16 @@ async function ghInstalled(run) {
 
 // 通过 gh 下载上游安装包：gh 会读取 HTTPS_PROXY，也能访问需要登录的私有仓库，而 Node 22 及更早版本的
 // 内置 fetch 不支持代理。下载之后同样校验大小和 SHA-256，所以安全边界与内置下载完全一致。
-async function downloadWithGh({ repository, tag, asset, platform, directory, run }) {
+async function downloadWithGh({ repository, tag, asset, platform, directory, run, sleep }) {
   const staging = await mkdtemp(join(tmpdir(), "installermarker-pack-download-"));
   try {
-    // --pattern 按 glob 匹配资产名；调用 gh 的封装会在失败时带上 gh 自己的报错说明
-    await ghText(["release", "download", tag, "--repo", repository, "--pattern", asset.name, "--dir", staging], { run });
+    // --pattern 按 glob 匹配资产名；调用 gh 的封装会在失败时带上 gh 自己的报错说明。
+    // 安装包动辄上百 MB，代理不稳时中途断开很常见，所以清掉半成品后重试
+    await withRetry(async () => {
+      await rm(staging, { recursive: true, force: true });
+      await mkdir(staging, { recursive: true });
+      await ghText(["release", "download", tag, "--repo", repository, "--pattern", asset.name, "--dir", staging], { run });
+    }, { sleep });
     const downloaded = join(staging, asset.name);
     const metadata = await lstat(downloaded);
     if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error(`Downloaded ${asset.name} is not a regular file.`);
@@ -267,15 +325,16 @@ async function downloadWithGh({ repository, tag, asset, platform, directory, run
 }
 
 async function runRemoteBuild(context) {
-  const { report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings } = context;
-  const forkName = await resolveFork(report.source.url, fork, run);
+  const { report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings, progress } = context;
+  const forkName = await resolveFork(report.source.url, fork, run, sleep);
   await ensureForkReady(forkName, run, sleep);
-  await enableActions(forkName, run, warnings);
+  progress(`Building in fork ${forkName}`);
+  await enableActions(forkName, run, warnings, sleep);
   const branch = `${PACK_BRANCH_PREFIX}${clock().toString(36)}-${randomUUID().slice(0, 8)}`;
   try {
     const head = await pushWorkflow({ fork: forkName, baseTree: report.source.treeSha, parent: report.source.commitSha, workflow: plan.build.workflow, branch, run });
     const runId = await waitForRun({ ...context, fork: forkName, branch, head });
-    await collectBuilds({ fork: forkName, runId, targets: buildTargets, destination: scratch, run });
+    await collectBuilds({ fork: forkName, runId, targets: buildTargets, destination: scratch, run, sleep, progress });
   } finally {
     if (!keepBranch) {
       try {
@@ -301,6 +360,7 @@ export async function packRepository(url, {
   dryRun = false,
   keepBranch = false,
   timeoutMinutes = 60,
+  progress = () => {},
   run = runProcess,
   sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms)),
   clock = () => Date.now(),
@@ -339,16 +399,17 @@ export async function packRepository(url, {
   try {
     // 源码构建在 GitHub Actions 上异步进行，等待期间同时下载可复用的上游安装包
     const buildTask = buildTargets.length
-      ? runRemoteBuild({ report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings, timeoutMinutes, startupGraceMs, pollMs })
+      ? runRemoteBuild({ report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings, progress, timeoutMinutes, startupGraceMs, pollMs })
       : null;
     buildTask?.catch(() => {});
     const useGh = releaseTargets.length > 0 && await ghInstalled(run);
     const { owner, repository: upstreamRepository } = parseGitHubUrl(report.source.url);
     for (const target of releaseTargets) {
       const platformDirectory = join(directory, target.platform);
+      progress(`Downloading upstream ${target.asset.name} for ${target.platform}`);
       if (useGh) {
         try {
-          const artifact = await downloadWithGh({ repository: `${owner}/${upstreamRepository}`, tag: plan.release.tag, asset: target.asset, platform: target.platform, directory, run });
+          const artifact = await downloadWithGh({ repository: `${owner}/${upstreamRepository}`, tag: plan.release.tag, asset: target.asset, platform: target.platform, directory, run, sleep });
           await writeFile(join(platformDirectory, "artifacts.json"), `${JSON.stringify({ schemaVersion: 1, source: plan.source, artifacts: [artifact], skipped: [] }, null, 2)}\n`, { flag: "wx" });
         } catch (error) {
           throw new Error(/timeout|timed out|connection|dial|reset|EOF|unreachable|TLS|proxy/i.test(error.message)

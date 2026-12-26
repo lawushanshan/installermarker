@@ -107,27 +107,33 @@ test("the macOS target gets a universal build command whenever the packager is k
   const project = (overrides) => report({ analysis: { ...base.analysis, project: { ...base.analysis.project, directory: "", artifactDirectories: ["dist", "out"], ...overrides } } });
   const mac = (overrides, options) => createPackPlan(project(overrides), { source: "build", targets: ["macos-universal"], ...options }).build;
 
-  // 项目脚本以打包器结尾：参数追加到脚本后面
+  // 项目脚本以打包器结尾：追加参数关闭发布（CI 里 electron-builder 默认会尝试发布），macOS 再要求 universal
   let build = mac({ suggestedBuildCommand: "npm ci && npm run build", directPackagerScript: true });
-  assert.equal(build.command, "npm ci && npm run build");
-  assert.equal(build.macCommand, "npm ci && npm run build -- --universal");
+  assert.equal(build.command, "npm ci && npm run build -- --publish never");
+  assert.equal(build.macCommand, "npm ci && npm run build -- --publish never --universal");
+  assert.equal(build.packager, "electron-builder");
   build = mac({ suggestedPackager: "electron-forge", suggestedBuildCommand: "npm ci && npm run make", directPackagerScript: true });
+  assert.equal(build.command, "npm ci && npm run make");
   assert.equal(build.macCommand, "npm ci && npm run make -- --arch universal");
   // 没有脚本时用 InstallerMarker 自己的打包命令
   build = mac({ suggestedBuildCommand: null });
+  assert.equal(build.command, "npm ci && npx electron-builder --publish never");
   assert.equal(build.macCommand, "npm ci && npx electron-builder --publish never --universal");
   assert.equal(build.macArtifactDirectories, undefined);
   // 脚本内容无法判断时不追加参数，交给收集脚本按文件名核对
   build = mac({ suggestedBuildCommand: "npm ci && npm run dist" });
+  assert.equal(build.command, "npm ci && npm run dist");
   assert.equal(build.macCommand, undefined);
+  assert.equal(build.packager, "electron-builder");
   // 用户给出的命令原样执行
   build = createPackPlan(project({ kind: "unknown", strategy: "manual" }), { source: "build", command: "./build.sh", targets: ["macos-universal"] }).build;
   assert.equal(build.command, "./build.sh");
   assert.equal(build.macCommand, undefined);
+  assert.equal(build.packager, undefined);
 
   const text = formatPackPlan(createPackPlan(project({ suggestedBuildCommand: "npm ci && npm run build", directPackagerScript: true }), { source: "build", targets: ["macos-universal", "windows-x64"] }));
-  assert.match(text, /macos-universal\s+build\s+npm ci && npm run build -- --universal/);
-  assert.match(text, /windows-x64\s+build\s+npm ci && npm run build\s+\[/);
+  assert.match(text, /macos-universal\s+build\s+npm ci && npm run build -- --publish never --universal/);
+  assert.match(text, /windows-x64\s+build\s+npm ci && npm run build -- --publish never\s+\[/);
 });
 
 test("Tauri macOS builds target both architectures and collect from the target-specific bundle directory", () => {
@@ -149,7 +155,7 @@ function fakeGitHub(payload) {
     if (url.endsWith("/repos/acme/widget")) return jsonResponse({ name: "widget", default_branch: "main", license: { spdx_id: "MIT" } });
     if (url.endsWith("/commits/main")) return jsonResponse({ sha: COMMIT, commit: { tree: { sha: TREE } } });
     if (url.includes(`/git/trees/${TREE}`)) return jsonResponse({ truncated: false, tree: [{ path: "package.json", type: "blob" }, { path: "package-lock.json", type: "blob" }] });
-    if (url.includes("/contents/package.json?ref=")) return jsonResponse({ encoding: "base64", size: 10, content: encode({ devDependencies: { electron: "^30.0.0" }, scripts: { dist: "electron-builder build" } }) });
+    if (url.includes("/contents/package.json?ref=")) return jsonResponse({ encoding: "base64", size: 10, content: encode({ devDependencies: { electron: "^30.0.0", "electron-builder": "^24.0.0" }, scripts: { dist: "electron-builder build" } }) });
     if (url.endsWith("/releases/latest")) return jsonResponse({
       assets: [{ name: "widget.dmg", browser_download_url: dmgUrl, size: payload.length, digest: `sha256:${sha256(payload)}` }],
       tag_name: "v1.2.3",
@@ -165,11 +171,14 @@ function fakeGitHub(payload) {
   return { fetch, requests };
 }
 
-async function writeBuiltPlatform(directory, platform) {
-  const name = platform === "windows-x64" ? "widget-setup.exe" : "widget.AppImage";
+const BUILT_NAMES = { "windows-x64": "widget-setup.exe", "linux-x64": "widget.AppImage" };
+
+async function writeBuiltPlatform(directory, platform, { exclusive = false } = {}) {
+  const name = BUILT_NAMES[platform];
   const payload = Buffer.from(`built ${platform}`);
+  const flag = exclusive ? "wx" : "w";
   await mkdir(directory, { recursive: true });
-  await writeFile(join(directory, name), payload);
+  await writeFile(join(directory, name), payload, { flag });
   await writeFile(join(directory, "build-artifacts.json"), `${JSON.stringify({
     schemaVersion: 1,
     source: { repository: "https://github.com/acme/widget", commit: COMMIT, license: "MIT" },
@@ -184,11 +193,20 @@ async function writeBuiltPlatform(directory, platform) {
   }, null, 2)}\n`);
 }
 
-// 假的 gh：记录每次调用，按 Git Data API 的顺序返回固定的对象 SHA
-function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = true, dmg = Buffer.from("upstream dmg") } = {}) {
+// 假的 gh：记录每次调用，按 Git Data API 的顺序返回固定的对象 SHA。
+// networkFailures 让指定操作先失败几次：真实 gh 把网络原因写在 stderr 最后一行（不带 gh: 前缀），
+// 且不会覆盖已存在的文件，所以中断的下载必须清理后才能重试
+function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = true, dmg = Buffer.from("upstream dmg"), networkFailures = {} } = {}) {
   const calls = [];
   const bodies = {};
   let lists = 0;
+  const drop = async (operation, detail, interrupted) => {
+    if (!(networkFailures[operation] > 0)) return false;
+    networkFailures[operation] -= 1;
+    if (interrupted) await interrupted();
+    throw Object.assign(new Error("gh failed with exit code 1."), { stdout: "", stderr: `${detail}\n` });
+  };
+  const TIMEOUT = 'net/http: TLS handshake timeout';
   const run = async (command, args) => {
     assert.equal(command, "gh");
     calls.push(args);
@@ -202,8 +220,14 @@ function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = tr
       const path = args[3];
       const input = args.includes("--input") ? args[args.indexOf("--input") + 1] : undefined;
       const body = input ? JSON.parse(await readFile(input, "utf8")) : undefined;
-      if (method === "POST" && path === "repos/acme/widget/forks") return { stdout: JSON.stringify({ full_name: "alice/widget" }), stderr: "" };
-      if (path === "repos/alice/widget") return { stdout: "{}", stderr: "" };
+      if (method === "POST" && path === "repos/acme/widget/forks") {
+        await drop("fork", `Post "https://api.github.com/repos/acme/widget/forks": ${TIMEOUT}`);
+        return { stdout: JSON.stringify({ full_name: "alice/widget" }), stderr: "" };
+      }
+      if (path === "repos/alice/widget") {
+        await drop("forkLookup", `Get "https://api.github.com/repos/alice/widget": ${TIMEOUT}`);
+        return { stdout: "{}", stderr: "" };
+      }
       if (path.endsWith("/actions/permissions")) return { stdout: "", stderr: "" };
       if (path.endsWith("/git/blobs")) { bodies.blob = body; return { stdout: JSON.stringify({ sha: "f".repeat(40) }), stderr: "" }; }
       if (path.endsWith("/git/trees")) { bodies.tree = body; return { stdout: JSON.stringify({ sha: "1".repeat(40) }), stderr: "" }; }
@@ -214,18 +238,34 @@ function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = tr
     if (kind === "run" && sub === "list") {
       lists += 1;
       const state = runStates[Math.min(lists - 1, runStates.length - 1)];
+      await drop("runList", `failed to get runs: Get "https://api.github.com/repos/alice/widget/actions/runs?per_page=5": ${TIMEOUT}`);
       const runs = state === "none" ? [] : [{ databaseId: 4242, status: state, conclusion: state === "completed" ? "failure" : null, headSha: HEAD.toUpperCase() }];
       return { stdout: JSON.stringify(runs), stderr: "" };
     }
-    if (kind === "run" && sub === "view" && args.includes("--json")) return { stdout: JSON.stringify({ jobs }), stderr: "" };
+    if (kind === "run" && sub === "view" && args.includes("--json")) {
+      await drop("runView", `failed to get run: Get "https://api.github.com/repos/alice/widget/actions/runs/4242": ${TIMEOUT}`);
+      return { stdout: JSON.stringify({ jobs }), stderr: "" };
+    }
     if (kind === "run" && sub === "view") return { stdout: "2026-01-01T00:00:00Z No linux-x64 installer was found in: dist, out.\n", stderr: "" };
     if (kind === "run" && sub === "download") {
-      await writeBuiltPlatform(args[args.indexOf("--dir") + 1], args[args.indexOf("--name") + 1].replace("installermarker-pack-", ""));
+      const directory = args[args.indexOf("--dir") + 1];
+      const platform = args[args.indexOf("--name") + 1].replace("installermarker-pack-", "");
+      // 中断的下载会留下一个截断的同名文件
+      await drop("runDownload", `failed to download artifacts: Get "https://productionresultssa0.blob.core.windows.net/…": unexpected EOF`, async () => {
+        await mkdir(directory, { recursive: true });
+        await writeFile(join(directory, BUILT_NAMES[platform]), "half", { flag: "wx" });
+      });
+      await writeBuiltPlatform(directory, platform, { exclusive: true });
       return { stdout: "", stderr: "" };
     }
     if (kind === "release" && sub === "download") {
-      await mkdir(args[args.indexOf("--dir") + 1], { recursive: true });
-      await writeFile(join(args[args.indexOf("--dir") + 1], args[args.indexOf("--pattern") + 1]), dmg);
+      const staging = args[args.indexOf("--dir") + 1];
+      await drop("releaseDownload", 'Get "https://release-assets.githubusercontent.com/…": unexpected EOF', async () => {
+        await mkdir(staging, { recursive: true });
+        await writeFile(join(staging, args[args.indexOf("--pattern") + 1]), "half", { flag: "wx" });
+      });
+      await mkdir(staging, { recursive: true });
+      await writeFile(join(staging, args[args.indexOf("--pattern") + 1]), dmg, { flag: "wx" });
       return { stdout: "", stderr: "" };
     }
     throw new Error(`Unexpected gh call: ${args.join(" ")}`);
@@ -246,9 +286,9 @@ async function withScratch(run) {
   }
 }
 
-function harness({ payload = Buffer.from("upstream dmg"), jobs = SUCCESSFUL_JOBS, runStates, available, downloaded } = {}) {
+function harness({ payload = Buffer.from("upstream dmg"), jobs = SUCCESSFUL_JOBS, runStates, available, downloaded, networkFailures } = {}) {
   const github = fakeGitHub(payload);
-  const gh = fakeGh({ jobs, runStates, available, dmg: downloaded ?? payload });
+  const gh = fakeGh({ jobs, runStates, available, dmg: downloaded ?? payload, networkFailures });
   let now = 1_700_000_000_000;
   return {
     github,
@@ -268,11 +308,19 @@ function harness({ payload = Buffer.from("upstream dmg"), jobs = SUCCESSFUL_JOBS
 test("pack builds missing platforms in a fork, reuses upstream installers, and writes a verified bundle", async () => withScratch(async (directory) => {
   const output = join(directory, "bundle");
   const { github, gh, options } = harness();
-  const result = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output });
+  const progress = [];
+  const result = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output, progress: (message) => progress.push(message) });
 
   assert.deepEqual(result.bundle.platforms.map((platform) => `${platform.platform}:${platform.origin}`), ["windows-x64:build", "macos-universal:release", "linux-x64:build"]);
   assert.equal((await verifyArtifactDirectory(output)).artifacts.length, 3);
   assert.deepEqual(result.warnings, []);
+  // 等待期间向用户报告进展：fork、运行页面、下载。远端构建与上游下载并行进行，所以不比较顺序
+  assert.deepEqual([...progress].sort(), [
+    "Building in fork alice/widget",
+    "Downloading upstream widget.dmg for macos-universal",
+    "Workflow run started: https://github.com/alice/widget/actions/runs/4242",
+    "Downloading build artifacts for windows-x64, linux-x64"
+  ].sort());
 
   const lines = (await readFile(join(output, "SHA256SUMS"), "utf8")).trim().split("\n");
   assert.deepEqual(lines.map((line) => line.slice(66)), ["linux-x64/widget.AppImage", "macos-universal/widget.dmg", "windows-x64/widget-setup.exe"]);
@@ -286,7 +334,9 @@ test("pack builds missing platforms in a fork, reuses upstream installers, and w
   assert.equal(gh.bodies.tree.tree[0].path, ".github/workflows/installermarker-pack.yml");
   const workflow = Buffer.from(gh.bodies.blob.content, "base64").toString("utf8");
   assert.match(workflow, /name: InstallerMarker pack/);
-  assert.match(workflow, /command: npm ci && npm run dist$/m);
+  assert.match(workflow, /command: npm ci && npm run dist -- --publish never$/m);
+  // electron-builder 打 rpm 需要 Ubuntu 镜像默认没有的工具
+  assert.match(workflow, /name: Install Linux packaging prerequisites\n\s+if: matrix\.target == 'linux-x64'\n\s+run: \|-\n\s+sudo apt-get update\n\s+sudo apt-get install --yes rpm libarchive-tools/);
   assert.match(workflow, /run: \$\{\{ matrix\.command \}\}/);
   assert.match(workflow, /contents: read/);
   assert.doesNotMatch(workflow, /secrets\./);
@@ -296,6 +346,26 @@ test("pack builds missing platforms in a fork, reuses upstream installers, and w
   assert.deepEqual(download, ["release", "download", "v1.2.3", "--repo", "acme/widget", "--pattern", "widget.dmg", "--dir", download[download.indexOf("--dir") + 1]]);
   assert.equal(github.requests.includes("https://github.com/acme/widget/releases/download/v1.2.3/widget.dmg"), false, "downloads go through the GitHub CLI when it is installed");
   assert.match(formatPackPlan(result.plan), /macos-universal\s+release\s+widget\.dmg/);
+}));
+
+test("transient network failures while forking, polling, and downloading are retried instead of aborting the build", async () => withScratch(async (directory) => {
+  const output = join(directory, "bundle");
+  const { gh, options } = harness({ networkFailures: { fork: 1, forkLookup: 1, runList: 2, runView: 1, runDownload: 1, releaseDownload: 1 } });
+  const result = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output });
+  assert.deepEqual(result.warnings, []);
+  assert.equal((await verifyArtifactDirectory(output)).artifacts.length, 3);
+  assert.equal(gh.downloads().length, 3, "the interrupted artifact download was retried");
+  assert.equal(gh.calls.filter((args) => args[0] === "release" && args[1] === "download").length, 2, "the interrupted installer download was retried");
+  assert.equal(gh.deletions().length, 1);
+}));
+
+test("a network outage that outlasts the retries reports where the run can be found and still cleans up", async () => withScratch(async (directory) => {
+  const { gh, options } = harness({ networkFailures: { runList: Number.POSITIVE_INFINITY } });
+  await assert.rejects(
+    () => packRepository("https://github.com/acme/widget", { ...options, outputDir: join(directory, "bundle") }),
+    /Could not reach GitHub while waiting for the build in alice\/widget: .*TLS handshake timeout.*https:\/\/github\.com\/alice\/widget\/actions/
+  );
+  assert.equal(gh.deletions().length, 1);
 }));
 
 test("a failed build job reports the platform and log tail, and still removes the temporary branch", async () => withScratch(async (directory) => {

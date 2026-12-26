@@ -64,7 +64,11 @@ The workflow runs the target project's own packaging command. That command execu
 | Tauri | `npm run tauri -- build`, with the Linux WebKit prerequisites installed on the Ubuntu runner |
 | Anything else | whatever you pass with `--command`, plus `--artifact-dir` if the output directory is not detected |
 
-Helper scripts are never chosen as the build command: `electron-builder install-app-deps` in a `postinstall` script does not count, because it does not build installers.
+Helper scripts are never chosen as the build command: `electron-builder install-app-deps` in a `postinstall` script does not count, because it does not build installers. Scripts that publish somewhere else (`--publish always`, `--publish=onTagOrDraft`) are skipped as well. For a script that calls Electron Builder directly, `--publish never` is appended, because inside CI Electron Builder otherwise tries to publish to an existing draft release and fails without a token.
+
+On the Ubuntu runner, Electron Builder builds install `rpm` and `libarchive-tools` first, because GitHub's image ships without the tools that `.rpm` packages need.
+
+While a build runs, `pack` reports progress on stderr: the fork it uses, the workflow run's URL, and each download. Transient network failures while forking, waiting for the run, or downloading artifacts are retried; a download that breaks off is restarted from an empty directory. macOS runners can stay queued for many minutes, so the default wait is 60 minutes (`--timeout-minutes`).
 
 Installers are collected from the output directory the project configures in `package.json` (`build.directories.output`), then from `dist` and `out`. Unpacked application directories (`*-unpacked`) are skipped, because the `.exe` files inside them are the application itself.
 
