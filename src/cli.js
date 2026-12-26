@@ -7,6 +7,7 @@ const OPTION_FIELDS = [
   "workspace",
   "recipeRoot",
   "targetPlatform",
+  "targetPlatforms",
   "buildCommand",
   "artifactDirectory",
   "allowUnsafeLocalBuild",
@@ -16,6 +17,16 @@ const OPTION_FIELDS = [
   "signResultFile",
   "releaseVerificationFile",
   "releaseTag",
+  "repo",
+  "public",
+  "prerelease",
+  "yes",
+  "title",
+  "notesFile",
+  "source",
+  "fork",
+  "keepBranch",
+  "timeoutMinutes",
   "token",
   "strict"
 ];
@@ -67,6 +78,27 @@ const COMMAND_SPECS = {
     allowed: ["targetPlatform", "buildCommand", "artifactDirectory", "outputDir", "dryRun", "force"],
     formats: textOnly,
     accepts: "package accepts only --target, --command, --artifact-dir, --output-dir, --dry-run, and --force options."
+  },
+  pack: {
+    inputTarget: "url",
+    missingInput: "A GitHub repository URL is required.",
+    allowed: ["outputDir", "targetPlatform", "targetPlatforms", "source", "buildCommand", "artifactDirectory", "fork", "keepBranch", "timeoutMinutes", "dryRun", "token"],
+    formats: textAndJson,
+    accepts: "pack accepts only --output-dir, --target, --source, --command, --artifact-dir, --fork, --keep-branch, --timeout-minutes, --dry-run, --token, --format, and --json options.",
+    validate(options) {
+      if (!options.help && options.source && !["auto", "release", "build"].includes(options.source)) throw new Error("--source must be auto, release, or build.");
+    }
+  },
+  publish: {
+    inputTarget: "artifactDirectory",
+    missingInput: "A bundle or artifact directory is required.",
+    allowed: ["repo", "releaseTag", "public", "prerelease", "yes", "title", "notesFile", "dryRun"],
+    formats: textAndJson,
+    accepts: "publish accepts only --repo, --release-tag, --public, --prerelease, --title, --notes-file, --yes, --dry-run, --format, and --json options.",
+    validate(options) {
+      if (!options.help && !options.repo) throw new Error("publish requires --repo owner/repository.");
+      if (!options.help && !options.releaseTag) throw new Error("publish requires --release-tag.");
+    }
   },
   validate: {
     inputTarget: "recipeFile",
@@ -157,6 +189,8 @@ function assertAllowedOptions(command, options, spec) {
   const allowed = new Set(spec.allowed);
   for (const field of OPTION_FIELDS) {
     if (field === spec.inputTarget) continue;
+    // --target 的多值形式与 targetPlatform 同时设置，随它一起按命令策略校验
+    if (field === "targetPlatforms") continue;
     if (field !== "format" && !allowed.has(field) && optionIsSet(options, field)) {
       throw new Error(spec.accepts);
     }
@@ -184,9 +218,13 @@ export function parseArguments(argumentsList) {
     dryRun: false,
     strict: false,
     allowUnsafeLocalBuild: false,
-    token: command === "inspect" ? process.env.GITHUB_TOKEN : undefined,
-    timeoutMs: command === "inspect" ? readTimeoutMs(process.env.INSTALLERMARKER_TIMEOUT_MS) : undefined,
-    downloadTimeoutMs: command === "materialize" ? readDownloadTimeoutMs(process.env.INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS) : undefined
+    keepBranch: false,
+    public: false,
+    prerelease: false,
+    yes: false,
+    token: ["inspect", "pack"].includes(command) ? process.env.GITHUB_TOKEN : undefined,
+    timeoutMs: ["inspect", "pack"].includes(command) ? readTimeoutMs(process.env.INSTALLERMARKER_TIMEOUT_MS) : undefined,
+    downloadTimeoutMs: ["materialize", "pack"].includes(command) ? readDownloadTimeoutMs(process.env.INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS) : undefined
   };
 
   const valueAfter = (index, option) => {
@@ -229,7 +267,31 @@ export function parseArguments(argumentsList) {
     } else if (argument === "--release-tag") {
       options.releaseTag = valueAfter(index, argument);
       index += 1;
-    } else if (argument === "--command") {
+    } else if (argument === "--source") {
+      options.source = valueAfter(index, argument);
+      index += 1;
+    } else if (argument === "--fork") {
+      options.fork = valueAfter(index, argument);
+      index += 1;
+    } else if (argument === "--repo") {
+      options.repo = valueAfter(index, argument);
+      index += 1;
+    } else if (argument === "--title") {
+      options.title = valueAfter(index, argument);
+      index += 1;
+    } else if (argument === "--notes-file") {
+      options.notesFile = valueAfter(index, argument);
+      index += 1;
+    } else if (argument === "--timeout-minutes") {
+      const value = Number(valueAfter(index, argument));
+      if (!Number.isInteger(value) || value <= 0) throw new Error("--timeout-minutes must be a positive integer.");
+      options.timeoutMinutes = value;
+      index += 1;
+    } else if (argument === "--keep-branch") options.keepBranch = true;
+    else if (argument === "--public") options.public = true;
+    else if (argument === "--prerelease") options.prerelease = true;
+    else if (argument === "--yes") options.yes = true;
+    else if (argument === "--command") {
       options.buildCommand = valueAfter(index, argument);
       index += 1;
     } else if (argument === "--artifact-dir") {
@@ -249,7 +311,9 @@ export function parseArguments(argumentsList) {
       options.recipeRoot = valueAfter(index, argument);
       index += 1;
     } else if (argument === "--target") {
-      options.targetPlatform = valueAfter(index, argument);
+      const value = valueAfter(index, argument);
+      (options.targetPlatforms ??= []).push(value);
+      options.targetPlatform ??= value;
       index += 1;
     } else if (!argument.startsWith("-") && !options.input) options.input = argument;
     else throw new Error(`Unknown or repeated argument: ${argument}`);
@@ -275,6 +339,8 @@ export function usage() {
   installermarker materialize <recipe.(json|yaml)> --output-dir <directory>
   installermarker build <recipe.(json|yaml)> --target <platform> --workspace <directory> --output-dir <directory> --allow-unsafe-local-build
   installermarker package <project-directory> [--command <command>] [--target <platform>] [--artifact-dir <directory>] [--output-dir <directory>]
+  installermarker pack <github-url> [--output-dir <directory>] [--target <platform>] [--source auto|release|build] [--command <command>] [--fork <owner/repo>] [--dry-run]
+  installermarker publish <bundle-or-artifact-directory> --repo <owner/repo> --release-tag <tag> [--public] [--prerelease] [--title <title>] [--notes-file <file>] [--yes] [--dry-run]
   installermarker validate <recipe.(json|yaml)> [--strict] [--format text|json]
   installermarker sbom <artifact-directory> [--format text|json]
   installermarker smoke-plan <artifact-directory> [--format text|json]
@@ -291,7 +357,7 @@ export function usage() {
   installermarker verify <artifact-directory> [--format text|json]
 
 Inspect options:
-  --recipe             Output an editable installer recipe draft
+  --recipe             Output an editable installer recipe draft (JSON unless --format yaml or the --output file ends in .yaml/.yml)
   --format <format>    text, json, or yaml (default: text)
   --json               Alias for --format json
   -o, --output <file>  Write output to a file; refuses to overwrite by default
@@ -322,6 +388,29 @@ Package options:
   --output-dir <dir>   Directory for copied packages and package-manifest.json
   --dry-run            Detect the project and print the package plan without executing
   --force              Allow replacing existing files in the output directory
+
+Pack options:
+  --output-dir <dir>   Directory for the bundle (default: dist/<repository name>)
+  --target <platform>  windows-x64, macos-universal, or linux-x64; may be repeated (default: all three)
+  --source <policy>    auto (default), release, or build; auto reuses digest-pinned upstream
+                       installers and builds the remaining platforms from source
+  --command <command>  Packaging command when none can be derived from the project
+  --artifact-dir <dir> Directory that receives built installers; may be repeated
+  --fork <owner/repo>  Repository to build in (default: your fork of the source repository)
+  --keep-branch        Keep the temporary workflow branch in the fork for debugging
+  --timeout-minutes <n> Wait limit for the GitHub Actions build (default: 60)
+  --dry-run            Print the plan and the generated workflow without building or writing
+  Building a platform requires the GitHub CLI (gh) to be installed and logged in.
+
+Publish options:
+  --repo <owner/repo>  Repository that receives the release; it must be able to see the built commit
+  --release-tag <tag>  Release tag, such as v1.0.0
+  --public             Publish the release publicly after verification (default: leave it as a draft)
+  --prerelease         Mark the release as a prerelease
+  --title <title>      Release title (default: <application> <tag>)
+  --notes-file <file>  Markdown release notes (default: generated with asset checksums)
+  --yes                Confirm the upload; without it the command only prints the plan
+  --dry-run            Print the plan without contacting GitHub
 
 Validate options:
   --strict             Treat unresolved warnings as a failure for CI

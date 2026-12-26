@@ -4,9 +4,12 @@
 
 [English](README.md)
 
-InstallerMarker 是一个本地源码打包器：读取开源项目目录，执行项目已有的打包命令，收集可分发文件，并输出带 SHA-256 的 `package-manifest.json`。GitHub 分析和审核流程仍然保留，但不是本地打包的必经步骤。
+InstallerMarker 把开源项目变成经过校验的 Windows、macOS、Linux 安装包，并发布成 GitHub Release。`installermarker pack <github-url>` 在上游已有带 digest 的安装包时直接收集，其余平台在 GitHub 托管的 runner 上从源码构建；`installermarker publish` 把校验过的安装包集合上传为草稿 Release。对于本机的项目，`installermarker package <directory>` 执行它已有的打包命令，并输出带 SHA-256 的 `package-manifest.json`。
 
 ## 0.2 版本能力
+
+- 一条命令把 GitHub 仓库打包成经过校验的三平台安装包集合：复用上游 Release 安装包，其余平台在 GitHub Actions 中构建。
+- 把校验过的安装包集合发布成 GitHub Release 草稿，逐个核对上传资产的 SHA-256，只在明确要求时对外公开。
 
 - 接受公开 GitHub 仓库链接。
 - 读取仓库元数据、Release 资产，以及少量标准构建清单，并从受支持的根清单中提取声明式依赖。
@@ -26,7 +29,7 @@ Inspect 模式不会克隆目标仓库、安装其依赖或执行其代码。提
 通过当前 GitHub Release 安装：
 
 ```bash
-npm install --global https://github.com/lawushanshan/installermarker/releases/download/v0.2.8/installermarker-0.2.8.tgz
+npm install --global https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz
 ```
 
 可使用 `installermarker --version` 查看当前安装的 CLI 版本。启用 npm 发布后，也可以使用 `npx installermarker` 运行相同命令。
@@ -34,15 +37,17 @@ npm install --global https://github.com/lawushanshan/installermarker/releases/do
 需要下载到本地后再安装时，可先验证 Release 附带的 SHA-256 校验文件：
 
 ```bash
-curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.2.8/installermarker-0.2.8.tgz
-curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.2.8/installermarker-0.2.8.tgz.sha256
-sha256sum -c installermarker-0.2.8.tgz.sha256 # Linux
-shasum -a 256 -c installermarker-0.2.8.tgz.sha256 # macOS
-gh attestation verify ./installermarker-0.2.8.tgz --repo lawushanshan/installermarker
-npm install --global ./installermarker-0.2.8.tgz
+curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz
+curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz.sha256
+sha256sum -c installermarker-0.3.0.tgz.sha256 # Linux
+shasum -a 256 -c installermarker-0.3.0.tgz.sha256 # macOS
+gh attestation verify ./installermarker-0.3.0.tgz --repo lawushanshan/installermarker
+npm install --global ./installermarker-0.3.0.tgz
 ```
 
 ```bash
+installermarker pack https://github.com/owner/repository
+installermarker publish dist/repository --repo your-name/repository --release-tag v1.2.3 --yes
 installermarker https://github.com/owner/repository
 installermarker https://github.com/owner/repository --recipe --format yaml
 installermarker package ./my-project --command "npm run dist" --artifact-dir dist --output-dir packages
@@ -82,6 +87,12 @@ INSTALLERMARKER_TIMEOUT_MS=60000 installermarker https://github.com/owner/reposi
 
 `materialize` 下载安装包时也可以通过 `INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS` 调高单个文件的下载超时（默认 600000 毫秒）。
 
+## 打包与分发
+
+`installermarker pack <github-url>` 在 `dist/<仓库名>` 生成一个经过校验的安装包集合：最新 GitHub Release 已提供带 digest 安装包的平台直接下载校验，其余平台在你自己的 fork 里用 GitHub 托管的 runner 从源码构建。`installermarker publish <安装包集合目录> --repo <owner/repo> --release-tag <tag> --yes` 把它上传为 GitHub Release 草稿，并逐个核对上传资产的 SHA-256；加 `--public` 才会对外公开。
+
+构建某个平台需要 GitHub CLI（`gh auth login`）。Node.js 22 及更早版本的内置下载不支持代理；`pack` 通过会读取 `HTTPS_PROXY` 的 `gh` 下载。可以先用 `installermarker pack <url> --dry-run` 查看计划，详见[打包与分发说明](docs/pack.zh-CN.md)。
+
 ## 示例
 
 查看 [examples/](examples/) 目录获取详细使用示例：
@@ -103,7 +114,7 @@ installermarker package ./project --command "npm run dist" --artifact-dir dist -
 
 ## 结果说明
 
-`available` 表示最新 GitHub Release 中存在目标平台的交付资产。生成的配方会区分可直接复用的安装包（`.msi`、`.dmg`、`.pkg`、`.AppImage`、`.deb`、`.rpm`）和仍需封装为安装包的压缩归档。
+`available` 表示最新 GitHub Release 中存在目标平台的交付资产。生成的配方会区分可直接复用的安装包（Windows 的 `.msi`、`.exe`，macOS 的 `.dmg`、`.pkg`，Linux 的 `.AppImage`、`.deb`、`.rpm`）和仍需封装为安装包的压缩归档。
 
 `likely` 表示检测到惯例上支持跨平台原生构建的项目类型，但仍需要在隔离环境中构建和冒烟测试。`needs_review` 表示现有证据不足，需要人工决定打包方案；它不是失败结果。
 
@@ -139,7 +150,7 @@ installermarker package ./project --command "npm run dist" --artifact-dir dist -
 
 ## 项目发布与维护
 
-Pull Request 会在 Node.js 20 和 22 上执行语法检查、单元测试与 npm 包内容检查。推送 `v0.2.0` 这样的标签后，发布工作流会生成 npm tarball、SHA-256 校验文件和 GitHub Artifact Attestation，并附加到 GitHub Release。只有在仓库配置了 `NPM_TOKEN` 后才会发布 npm 包。
+Pull Request 会在 Node.js 20、22 和 24 上执行语法检查、单元测试与 npm 包内容检查。推送 `v0.2.0` 这样的标签后，发布工作流会生成 npm tarball、SHA-256 校验文件和 GitHub Artifact Attestation，并附加到 GitHub Release。只有在仓库配置了 `NPM_TOKEN` 后才会发布 npm 包。
 
 首次发布前，请创建 GitHub 仓库，将其添加为 `origin` 远端并推送 `main`：
 
@@ -156,11 +167,11 @@ git push -u origin main
 
 ## 范围与路线图
 
-0.2 版本包含静态分析、固定 commit 的配方生成、已有安装包的校验落盘、已验证产物目录的只读 SBOM 投影、只读 smoke-test 计划生成、外部隔离 smoke 结果校验、只读签名请求计划、外部受保护签名结果校验、只读产物扫描请求计划、外部批准扫描器结果校验、最终发布证据聚合、只读发布请求计划和 publish-plan 工作流生成、外部受保护发布结果校验和 publish-verification 工作流生成、只读发布门禁计划、发布门禁包一致性校验，以及带构建 provenance 和构建产出 SBOM 证据采集的 Electron/Tauri、Go、Rust、Python 源码构建路径。下一阶段将增加约定式打包适配器、更完整的构建期依赖 SBOM 生成、隔离的 smoke-test 执行集成、批准扫描器执行集成，以及受保护的签名服务。
+0.2 版本包含通过 `pack` 和 `publish` 实现的一条命令多平台打包与 GitHub Release 发布、静态分析、固定 commit 的配方生成、已有安装包的校验落盘、已验证产物目录的只读 SBOM 投影、只读 smoke-test 计划生成、外部隔离 smoke 结果校验、只读签名请求计划、外部受保护签名结果校验、只读产物扫描请求计划、外部批准扫描器结果校验、最终发布证据聚合、只读发布请求计划和 publish-plan 工作流生成、外部受保护发布结果校验和 publish-verification 工作流生成、只读发布门禁计划、发布门禁包一致性校验，以及带构建 provenance 和构建产出 SBOM 证据采集的 Electron/Tauri、Go、Rust、Python 源码构建路径。下一阶段将增加面向 Go、Rust、Python 的一键打包适配器、安装包签名与公证、winget 和 Homebrew 等软件源分发渠道、更完整的构建期依赖 SBOM 生成，以及隔离的 smoke-test 执行集成。
 
 Windows Authenticode 证书，以及 macOS Developer ID 和公证凭据，绝不能暴露给仓库的构建脚本。
 
-更多信息请参阅：[贡献指南（中文）](CONTRIBUTING.zh-CN.md)、[安全策略（中文）](SECURITY.zh-CN.md)、[架构说明（中文）](docs/architecture.zh-CN.md)、[安装包落盘说明（中文）](docs/materialize.zh-CN.md)、[本地产物验证说明（中文）](docs/verify.zh-CN.md) 和 [发布指南（中文）](docs/releasing.zh-CN.md)。
+更多信息请参阅：[贡献指南（中文）](CONTRIBUTING.zh-CN.md)、[安全策略（中文）](SECURITY.zh-CN.md)、[架构说明（中文）](docs/architecture.zh-CN.md)、[打包与分发说明（中文）](docs/pack.zh-CN.md)、[安装包落盘说明（中文）](docs/materialize.zh-CN.md)、[本地产物验证说明（中文）](docs/verify.zh-CN.md) 和 [发布指南（中文）](docs/releasing.zh-CN.md)。
 
 版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 

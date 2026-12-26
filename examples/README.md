@@ -33,6 +33,19 @@
 
 ---
 
+### [打包与分发示例](./pack-and-distribute.md)
+
+把开源项目打包成安装包集合，并发布成 GitHub Release。
+
+**包含内容**：
+- `pack` 的计划预览、打包和产物目录结构
+- `verify` 与 `publish` 的完整流程（草稿、复核、公开）
+- 真实运行的命令输出
+
+**适合人群**：想把别人的开源项目打包并分发出去的用户
+
+---
+
 ### [故障排除指南](./troubleshooting.md)
 
 解决使用 installermarker 时遇到的常见问题。
@@ -52,14 +65,14 @@
 ## 快速开始
 
 ```bash
-# 1. 安装 installermarker
-npm install -g installermarker
+# 1. 安装 installermarker（安装方式与主 README 的“快速开始”一致；npm 发布前从 GitHub Release 安装）
+npm install --global https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz
 
-# 2. 设置 GitHub Token
+# 2. 设置 GitHub Token（公开仓库可以省略，设置后 API 限额更高）
 export GITHUB_TOKEN=github_pat_xxxxx
 
-# 3. 分析项目
-installermarker https://github.com/exelban/stats --recipe -o recipe.json
+# 3. 分析项目并生成配方
+installermarker https://github.com/exelban/stats --recipe --format json -o recipe.json
 
 # 4. 验证配方
 installermarker validate recipe.json

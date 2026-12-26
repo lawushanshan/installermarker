@@ -1,6 +1,6 @@
 {
   "name": "installermarker",
-  "version": "0.2.8",
+  "version": "0.3.0",
   "description": "Turn reviewed GitHub projects into verified cross-platform local installer artifacts.",
   "repository": {
     "type": "git",
@@ -29,7 +29,7 @@
   "scripts": {
     "start": "node ./bin/installermarker.js",
     "test": "node --test",
-    "check": "node --check ./bin/installermarker.js && node --check ./src/*.js",
+    "check": "node --check ./bin/installermarker.js && node --check ./src/*.js && node --check ./src/pack-collect.cjs",
     "pack:dry-run": "npm pack --dry-run"
   },
   "keywords": [

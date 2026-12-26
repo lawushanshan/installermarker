@@ -13,7 +13,17 @@ The shorter local packaging path is:
 local project directory -> detect project and packaging command -> build on current host -> collect distributables -> package-manifest.json
 ```
 
-`installermarker package` is the everyday entry point. It does not require a GitHub recipe and does not run signing, scanning, or release gates; it runs the project's existing packaging command on the current host and collects common installer or archive files.
+The multi-platform packaging and distribution path is:
+
+```text
+GitHub URL -> pack (upstream release installers + GitHub Actions builds) -> verified bundle -> publish -> GitHub Release
+```
+
+`installermarker package` is the everyday entry point for a project on your own machine. It does not require a GitHub recipe and does not run signing, scanning, or release gates; it runs the project's existing packaging command on the current host and collects common installer or archive files.
+
+`installermarker pack` is the entry point for other people's projects. It reuses the read-only inspection, then for each platform either downloads a digest-pinned upstream installer through the GitHub CLI or builds the platform in GitHub Actions: a temporary commit containing only a generated workflow is pushed to a branch of the user's fork, and the resulting artifacts are verified locally and assembled into a bundle directory with `bundle-manifest.json`, one platform directory per target, and `SHA256SUMS`.
+
+`installermarker publish` is the first command with external side effects. It uploads a verified bundle or artifact directory to a GitHub Release through the user's own GitHub CLI login, which InstallerMarker never reads or stores. It is gated behind `--yes`, creates drafts by default, verifies every uploaded asset's size and digest through the API, and publishes the release only with `--public`. See [pack and distribute](pack.md).
 
 The current CLI implements read-only discovery, pinned recipes, a restricted materialization worker for existing installers, and source-build workers for Electron, Tauri, and reviewer-configured Go/Rust/Python native packaging. Discovery resolves the default branch to an immutable commit, then uses the GitHub REST API to retrieve the pinned tree, an allowlist of root-level manifests, declared dependency inventory from supported manifests, lockfile presence from the tree, a small dependency risk scan, and the latest release. Materialization can download digest-pinned installers from that repository's public GitHub Releases, but no artifact or target-repository instruction is executed as a command.
 

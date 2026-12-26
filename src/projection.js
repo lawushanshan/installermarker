@@ -1,4 +1,4 @@
-const SUPPORTED_MANIFESTS = new Set(["artifacts.json", "build-artifacts.json"]);
+const SUPPORTED_MANIFESTS = new Set(["artifacts.json", "build-artifacts.json", "bundle-manifest.json"]);
 
 export function assertVerifiedArtifactDirectory(verification) {
   if (!verification?.manifestData || !Array.isArray(verification.artifacts) || !Array.isArray(verification.manifestData.artifacts)) {

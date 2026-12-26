@@ -1,5 +1,5 @@
 import { createGitHubClient, decodeContent, parseGitHubUrl } from "./github.js";
-import { classifyTargets, detectProject } from "./detect.js";
+import { classifyTargets, detectProject, rankNestedDesktopManifests } from "./detect.js";
 import { assessDependencyRisks, extractDependencyInventory } from "./dependencies.js";
 
 const INTERESTING_FILES = new Set([
@@ -22,11 +22,15 @@ export async function analyzeRepository(url, { fetch, token, timeoutMs } = {}) {
   if (tree.truncated) throw new Error("Repository tree is too large for safe automatic inspection. Add an explicit recipe manually.");
 
   const blobPaths = tree.tree.filter((item) => item.type === "blob").map((item) => item.path);
-  const paths = blobPaths.filter((path) => INTERESTING_FILES.has(path));
-  const files = await Promise.all(paths.map(async (path) => {
+  const readFiles = (paths) => Promise.all(paths.map(async (path) => {
     const content = await github.content(owner, repository, path, commit.sha);
     return { path, content: decodeContent(content) };
   }));
+  const files = await readFiles(blobPaths.filter((path) => INTERESTING_FILES.has(path)));
+  // 根目录看不出桌面应用时才读取 monorepo 子包里的清单，避免每个仓库都多付 API 请求
+  if (["node", "unknown"].includes(detectProject(files).kind)) {
+    files.push(...await readFiles(rankNestedDesktopManifests(blobPaths).slice(0, 6)));
+  }
   const project = detectProject(files);
   const dependencies = extractDependencyInventory(files, { paths: blobPaths });
   const dependencyRisks = assessDependencyRisks(dependencies);

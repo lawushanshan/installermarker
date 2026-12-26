@@ -4,6 +4,19 @@ All notable changes to InstallerMarker are documented here. Versions follow Sema
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-26
+
+- Added a `pack` command that turns a GitHub repository into a verified Windows, macOS, and Linux installer bundle. It reuses digest-pinned upstream release installers and builds the remaining platforms on GitHub Actions through a temporary, read-only workflow pushed to the user's fork. macOS builds are universal (`--universal` for Electron Builder, `--arch universal` for Electron Forge, `--target universal-apple-darwin` for Tauri), and the collector refuses or skips installers whose file name declares another architecture. It uses only packager build scripts as the project's build command, searches the output directory configured in `package.json` first, and never collects unpacked application directories.
+- Added a `publish` command that uploads a verified bundle or artifact directory to a GitHub Release as a draft, compares every uploaded asset's size and SHA-256 digest with the local file, and publishes the release only with `--public`. It refuses a tag that already points at another commit, and it is the first command with external side effects, requiring `--yes`.
+- Added `schema/bundle-manifest.schema.json`; `verify`, `sbom`, and the plan commands now accept multi-platform bundle directories.
+- Windows `.exe` installers now count as reusable upstream installers, with setup packages ranked above portable builds, and unlabelled macOS installers are preferred over arm64-only builds for the `macos-universal` target.
+- Project detection now reads nested manifests from monorepo packages such as `apps/desktop` or `packages/app-desktop` when the root does not reveal a desktop app, and scopes the suggested build command and artifact directories to that package.
+- `--recipe` now writes JSON unless `--format yaml` is given or the `--output` file ends in `.yaml` or `.yml`, so `.json` output files no longer receive YAML.
+- GitHub API requests retry transient failures such as terminated connections, rate limits, and server errors up to twice and report the underlying cause.
+- `pack` downloads upstream installers through the GitHub CLI, which honors `HTTPS_PROXY` and the user's existing login; the built-in downloader remains the fallback when the CLI is not installed.
+- `pack` reports progress on stderr and retries transient network failures while forking, waiting for the workflow run, and downloading artifacts. The temporary build never publishes: scripts that publish elsewhere are skipped and Electron Builder scripts get `--publish never`. Linux builds run on `ubuntu-24.04`, because rpm 4.20 and later ignore the build root that Electron Builder's bundled fpm passes, which breaks `.rpm` packages on newer images. Its repository analysis uses the GitHub CLI login unless `--token` is given, so it is not limited to the anonymous quota of 60 requests per hour.
+- Rewrote the usage examples so their output matches the CLI, pinned the example workflow actions to commits, and corrected troubleshooting advice that would have weakened integrity checks.
+- Added the [pack and distribute guide](docs/pack.md) in English and Chinese.
 - Added a plan-only `release-plan` command that composes verification, SBOM, smoke-test, artifact-scan, and signing gates for verified artifact directories.
 - Added a no-secret `release-gate` workflow that downloads a verified workflow artifact directory and uploads review JSON for verification, SBOM, smoke, scan, signing, and release gates.
 - Added a no-secret `release-verify` workflow that downloads verified artifacts and raw external result JSON files, then uploads final release evidence verification.

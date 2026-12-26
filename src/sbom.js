@@ -2,15 +2,11 @@ import { assertVerifiedArtifactDirectory, artifactProjection, manifestProjection
 
 export function createArtifactSbom(verification, { generatedAt = new Date().toISOString() } = {}) {
   assertVerifiedArtifactDirectory(verification);
-  const isBuildManifest = verification.manifest === "build-artifacts.json";
+  // 来源随产物而定：复用的 Release 安装包记录 sourceUrl，源码构建产物记录 sourcePath（bundle 里两者可能并存）
   const components = verification.artifacts.map((artifact, index) => {
-    const sourceArtifact = verification.manifestData.artifacts[index];
-    return {
-      ...artifactProjection(artifact),
-      provenance: isBuildManifest
-        ? { sourcePath: sourceArtifact.sourcePath }
-        : { sourceUrl: sourceArtifact.sourceUrl }
-    };
+    const recorded = verification.manifestData.artifacts[index];
+    const provenance = recorded?.sourceUrl !== undefined ? { sourceUrl: recorded.sourceUrl } : { sourcePath: recorded?.sourcePath };
+    return { ...artifactProjection(artifact), provenance };
   });
 
   return {

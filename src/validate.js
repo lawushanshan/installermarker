@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
 const SHA256 = /^sha256:([0-9a-f]{64})$/i;
 const INSTALLER_EXTENSIONS = {
-  "windows-x64": /\.msi$/i,
+  "windows-x64": /\.(msi|exe)$/i,
   "macos-universal": /\.(dmg|pkg)$/i,
   "linux-x64": /\.(appimage|deb|rpm)$/i
 };
