@@ -39,7 +39,55 @@ test("uses the declared package manager for local Tauri builds", async () => {
     }));
     const result = await inspectLocalProject(directory);
     assert.equal(result.project.kind, "tauri");
-    assert.equal(result.suggestedBuildCommand, "pnpm install --frozen-lockfile && pnpm run tauri -- build");
+    // pnpm 会把脚本名后的 -- 原样传给脚本，所以 tauri 的子命令不能再用 -- 隔开
+    assert.equal(result.suggestedBuildCommand, "pnpm install --frozen-lockfile && pnpm run tauri build");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("local Tauri commands follow the package manager, including how it passes the -- separator", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "installermarker-local-test-"));
+  const tauri = { devDependencies: { "@tauri-apps/cli": "^2.0.0" }, scripts: { tauri: "tauri" } };
+  // npm 与 Yarn 1 会吞掉脚本名后的第一个 --，pnpm、Yarn 2+、bun 则把它原样传给脚本
+  const cases = [
+    { files: { "package-lock.json": "{}", "package.json": tauri }, command: "npm ci && npm run tauri -- build" },
+    { files: { "yarn.lock": "", "package.json": tauri }, command: "yarn install --frozen-lockfile && yarn tauri -- build" },
+    { files: { "yarn.lock": "", "package.json": { ...tauri, packageManager: "yarn@4.17.0" } }, command: "yarn install --frozen-lockfile && yarn tauri build" },
+    // 没声明版本时，.yarnrc.yml 的存在说明用的是 Yarn 2+
+    { files: { "yarn.lock": "", ".yarnrc.yml": "nodeLinker: node-modules\n", "package.json": tauri }, command: "yarn install --frozen-lockfile && yarn tauri build" },
+    { files: { "bun.lockb": "", "package.json": tauri }, command: "bun install --frozen-lockfile && bun run tauri build" }
+  ];
+  try {
+    for (const { files, command } of cases) {
+      await rm(directory, { recursive: true, force: true });
+      await mkdir(join(directory, "src-tauri"), { recursive: true });
+      await writeFile(join(directory, "src-tauri", "tauri.conf.json"), "{}");
+      await Promise.all(Object.entries(files).map(([name, content]) => writeFile(join(directory, name), typeof content === "string" ? content : JSON.stringify(content))));
+      const result = await inspectLocalProject(directory);
+      assert.equal(result.project.kind, "tauri");
+      assert.equal(result.suggestedBuildCommand, command);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("local inspection looks inside a project whose root only describes a backend or a container", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "installermarker-local-test-"));
+  try {
+    await writeFile(join(directory, "Dockerfile"), "FROM node:22\n");
+    await writeFile(join(directory, "go.mod"), "module example.com/sample\n");
+    await mkdir(join(directory, "apps", "desktop", "src-tauri"), { recursive: true });
+    await writeFile(join(directory, "apps", "desktop", "package.json"), JSON.stringify({ packageManager: "yarn@4.17.0", devDependencies: { "@tauri-apps/cli": "^2.0.0" }, scripts: { tauri: "tauri" } }));
+    await writeFile(join(directory, "apps", "desktop", "yarn.lock"), "");
+    await writeFile(join(directory, "apps", "desktop", "src-tauri", "tauri.conf.json"), "{}");
+    const result = await inspectLocalProject(directory);
+    assert.equal(result.project.kind, "tauri");
+    // 仓库根目录没有 package.json：依赖（和决定包管理器的锁文件）都在子包里。
+    // 子包声明的 yarn@4 不会被误当成 Yarn 1，所以不加分隔符
+    assert.equal(result.suggestedBuildCommand, "cd apps/desktop && yarn install --frozen-lockfile && yarn tauri build");
+    assert.deepEqual(result.artifactDirectories, ["apps/desktop/src-tauri/target/release/bundle"]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

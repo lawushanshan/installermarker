@@ -62,11 +62,21 @@ workflow 执行的是目标项目自己的打包命令。这条命令会执行�
 
 | 项目 | 命令 |
 |---|---|
-| 使用 Electron Builder 或 Electron Forge 的 Electron 项目 | 项目自己的、最后一条命令是打包器构建步骤的脚本（`electron-builder [build]` 或 `electron-forge make`）；没有脚本时是 `npx electron-builder --publish never` 或 `npx electron-forge make` |
-| Tauri | `npm run tauri -- build`，并在 Ubuntu runner 上安装 Linux WebKit 依赖 |
-| 其他项目 | 你通过 `--command` 传入的命令；输出目录未被检测到时再加 `--artifact-dir` |
+| 使用 Electron Builder 或 Electron Forge 的 Electron 项目 | 项目自己的、最后一条命令是打包器构建步骤的脚本（`electron-builder [build]` 或 `electron-forge make`）；没有这种脚本时，通过项目的包管理器调用 `electron-builder --publish never` 或 `electron-forge make` |
+| Tauri | 项目的 `tauri` 脚本加 `build`（npm 项目是 `npm run tauri -- build`），并在 Ubuntu runner 上安装 Linux WebKit 依赖 |
+| 其他项目 | 你通过 `--command` 传入的命令，在仓库根目录执行；输出目录未被检测到时再加 `--artifact-dir` |
 
 辅助脚本不会被选作构建命令：例如 `postinstall` 里的 `electron-builder install-app-deps`，因为它不产出安装包。要求发布到别处的脚本（`--publish always`、`--publish=onTagOrDraft`）同样会被跳过。对于直接调用 Electron Builder 的脚本，会追加 `--publish never`：在 CI 环境里 electron-builder 默认会尝试把产物发布到已有的草稿 Release，没有令牌时整个构建以失败告终。
+
+### 用哪个包管理器
+
+安装依赖和运行脚本都用项目自己的包管理器，不再默认 npm——`npm ci` 在 pnpm、Yarn、Bun 项目上会直接失败。先看 `package.json` 里的 `packageManager`（corepack 约定）；没有声明时由锁文件决定：`pnpm-lock.yaml`、`yarn.lock`、`bun.lock` 或 `bun.lockb`，最后才是 `package-lock.json` 或 `npm-shrinkwrap.json`，因为项目换过包管理器后常会留下旧的 npm 锁文件。有锁文件时冻结依赖安装（`npm ci`、`pnpm install --frozen-lockfile`、`yarn install --frozen-lockfile`、`bun install --frozen-lockfile`），没有锁文件时就是普通的 `install`。
+
+runner 上只预装了 npm 和 Yarn 1，所以 workflow 会在构建前准备好其他的：pnpm 和 Yarn 2+ 执行 `corepack enable`（之后按 `packageManager` 里声明的版本运行），Bun 执行 `npm install --global bun`。项目用的是 pnpm 或 Yarn 2+ 却没有声明版本时，workflow 替你选一个：pnpm 选 9——它和 pnpm 10 及以后读同样的锁文件格式，但不会拦截依赖的构建脚本（Electron 是在 `postinstall` 里下载二进制的）；Yarn 选 4，因为 npm 上 `yarn` 的 `latest` 标签指向的是 Yarn 1。
+
+给脚本追加参数的写法取决于包管理器。npm 和 Yarn 1 会吞掉脚本名后的第一个 `--`；pnpm 和 Yarn 2+ 会把它原样传给脚本，而 Electron Builder 和 Tauri CLI 把它当作选项的结束，后面的参数全部失效。所以 npm 和 Yarn 1 写成 `npm run build -- --publish never`，pnpm、Yarn 2+ 和 Bun 写成 `pnpm run build --publish never`。Yarn 2+ 项目没有打包脚本时改用 `yarn exec electron-builder`，因为 Plug'n'Play 模式下没有 `node_modules/.bin`，`npx` 找不到它。
+
+monorepo 里，依赖安装在 workspace 根所在的位置：仓库根目录有 `package.json` 时在根目录安装，再 `cd` 进桌面应用的子包运行脚本。根目录完全没有 `package.json` 时（后端仓库里带一个独立的前端应用），安装和脚本都在那个子目录里执行，由它自己的锁文件决定包管理器。所有命令都从仓库根目录开始、自带 `cd`，workflow 不再设置工作目录，所以自定义的 `--command` 需要在子包里执行时要自己写上 `cd <子包> &&`。`--dry-run` 会打印每个平台最终执行的命令和所用的包管理器，构建前请先核对。
 
 Linux 构建使用 `ubuntu-24.04` runner，而不是 `ubuntu-latest`。rpm 4.20 起，`rpmbuild` 会按包名动态生成 build root，不再采用 Electron Builder 自带 fpm 在命令行上传入的那个，因此在新镜像上打 `.rpm` 包会失败。较旧的镜像还会让原生模块链接到更老的 glibc，AppImage 能在更多发行版上运行。镜像里缺少 `rpmbuild` 时，Electron Builder 项目会先安装它。
 
@@ -78,7 +88,7 @@ Linux 构建使用 `ubuntu-24.04` runner，而不是 `ubuntu-latest`。rpm 4.20 
 
 **macOS 构建是 universal 的。** GitHub 的 macOS runner 是 arm64 机器，照默认配置构建只会得到 arm64-only 的安装包，却被归在 `macos-universal` 名下。所以只要能确定打包器，InstallerMarker 就显式要求 universal 构建：Electron Builder 加 `--universal`，Electron Forge 加 `--arch universal`，Tauri 加 `--target universal-apple-darwin` 并安装两个 Rust target。使用自定义 `--command` 时无法判断构建内容，收集脚本改为核对文件名：macOS 产物声明了单一架构（如 `app-1.0.0-arm64.dmg`）时构建失败，x64 目标会跳过声明了其他架构的产物（如 `win-ia32.exe`）。这只是文件名检查，不会检视二进制本身。
 
-因此 Go、Rust、Python 项目目前仍需显式的 `--command`，一键适配器在计划中。
+因此 Go、Rust、Python 项目目前仍需显式的 `--command`，一键适配器在计划中。根目录只描述后端或容器的仓库（只有 `go.mod`、`Dockerfile` 等）不算在内：只要子目录里恰好有一个桌面应用，`inspect` 和 `pack` 都会找到它。
 
 ## 发布
 

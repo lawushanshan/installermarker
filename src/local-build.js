@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { access, copyFile, lstat, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { basename, join, relative, resolve, sep } from "node:path";
-import { detectProject, isIgnoredProjectDirectory, isNestedDesktopManifestPath } from "./detect.js";
+import { declaredPackageManager, detectProject, isDesktopProject, isIgnoredProjectDirectory, isNestedDesktopManifestPath, isPackagerBuild, packageManagerCommand } from "./detect.js";
 import { runProcess } from "./build.js";
 
 const HOST_TARGETS = { win32: "windows-x64", darwin: "macos-universal", linux: "linux-x64" };
@@ -33,6 +33,7 @@ async function projectFiles(directory) {
     "yarn.lock",
     "bun.lock",
     "bun.lockb",
+    ".yarnrc.yml",
     "pyproject.toml",
     "requirements.txt",
     "setup.py",
@@ -47,30 +48,29 @@ async function projectFiles(directory) {
   return (await Promise.all(names.map((name) => readFileIfPresent(directory, name)))).filter(Boolean);
 }
 
-function packageManagerCommand(files, manifest) {
-  const paths = new Set(files.map((file) => file.path));
-  const declared = typeof manifest.packageManager === "string" ? manifest.packageManager.split("@")[0] : null;
-  if (paths.has("pnpm-lock.yaml") || declared === "pnpm") return { install: "pnpm install --frozen-lockfile", run: "pnpm run" };
-  if (paths.has("yarn.lock") || declared === "yarn") return { install: "yarn install --frozen-lockfile", run: "yarn" };
-  if (paths.has("bun.lock") || paths.has("bun.lockb") || declared === "bun") return { install: "bun install --frozen-lockfile", run: "bun run" };
-  return { install: paths.has("package-lock.json") || paths.has("npm-shrinkwrap.json") ? "npm ci" : "npm install", run: "npm run" };
-}
+// 决定包管理器的文件：锁文件，以及说明项目用的是 Yarn 2+ 的 .yarnrc.yml
+const INSTALL_FILES = new Set(["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", ".yarnrc.yml"]);
 
-function packageScriptCommand(content, files, project, directory = "") {
+function packageScriptCommand(content, installPaths, project, directory = "") {
   try {
     const manifest = JSON.parse(content);
     const scripts = manifest.scripts ?? {};
+    const manager = packageManagerCommand(installPaths, declaredPackageManager(manifest), { berryConfig: installPaths.some((path) => /(?:^|\/)\.yarnrc\.yml$/.test(path)) });
     const dependencies = { ...manifest.dependencies, ...manifest.devDependencies };
-    const manager = packageManagerCommand(files, manifest);
-    const location = directory ? `cd ${directory} && ` : "";
-    if (project.kind === "tauri" && scripts.tauri) return `${manager.install} && ${location}${manager.run} tauri -- build`;
+    // 依赖在 workspace 根目录或子包里安装（见 detect 的 installDirectory），安装之后再进入子包运行脚本
+    const installDirectory = project.installDirectory ?? "";
+    const install = installDirectory ? `cd ${installDirectory} && ${manager.install}` : manager.install;
+    const location = directory && directory !== installDirectory ? `cd ${directory} && ` : "";
+    // npm 会吞掉 tauri 后面的 --，pnpm 与 Yarn 2+ 不会，分隔符由包管理器决定
+    if (project.kind === "tauri" && scripts.tauri) return `${install} && ${location}${manager.run} tauri${manager.separator}build`;
+    // 与远程构建同一规则：脚本最后一条命令必须是打包器的构建步骤，install-app-deps 之类的辅助脚本不算
     const packagerScript = dependencies["electron-builder"]
-      ? Object.entries(scripts).find(([, command]) => typeof command === "string" && /(?:^|\s)electron-builder(?:\s|$)/.test(command))?.[0]
+      ? Object.entries(scripts).find(([, command]) => isPackagerBuild(command, "electron-builder"))?.[0]
       : dependencies["@electron-forge/cli"]
-        ? Object.entries(scripts).find(([, command]) => typeof command === "string" && /(?:^|\s)electron-forge(?:\s|$)/.test(command))?.[0]
+        ? Object.entries(scripts).find(([, command]) => isPackagerBuild(command, "electron-forge"))?.[0]
         : null;
     const script = packagerScript ?? ["dist", "make", "package", "compile", "build"].find((name) => scripts[name]);
-    return script ? `${manager.install} && ${location}${manager.run} ${script}` : null;
+    return script ? `${install} && ${location}${manager.run} ${script}` : null;
   } catch {
     return null;
   }
@@ -78,9 +78,9 @@ function packageScriptCommand(content, files, project, directory = "") {
 
 const SKIPPED_LOCAL_DIRECTORIES = new Set(["dist", "build", "out", "target", "coverage"]);
 
-// 与 inspect 一致：读取 monorepo 子包里的桌面应用清单，最多向下三层，不跟随符号链接
+// 与 inspect 一致：读取 monorepo 子包里的桌面应用清单，最多向下三层（apps/desktop/src-tauri），不跟随符号链接
 async function nestedDesktopFiles(root, files, relative = "", depth = 0) {
-  if (depth >= 3) return;
+  if (depth > 3) return;
   for (const entry of await readdir(join(root, relative), { withFileTypes: true })) {
     if (entry.isSymbolicLink()) continue;
     const path = relative ? `${relative}/${entry.name}` : entry.name;
@@ -99,13 +99,19 @@ export async function inspectLocalProject(projectDirectory) {
   const files = await projectFiles(directory);
   if (!files.length) throw new Error(`No supported project manifest found in: ${directory}`);
   let project = detectProject(files);
-  if (project.kind === "node" || project.kind === "unknown") {
+  // 与 inspect 一致：根目录不是桌面应用时到子包里找
+  if (!isDesktopProject(project)) {
     await nestedDesktopFiles(directory, files);
     project = detectProject(files);
   }
   const packageDirectory = project.directory ?? "";
   const packageJson = files.find((file) => file.path === [packageDirectory, "package.json"].filter(Boolean).join("/"));
-  const localPackageCommand = packageJson ? packageScriptCommand(packageJson.content, files, project, packageDirectory) : null;
+  // 子包里安装依赖时，决定包管理器的锁文件也在子包里
+  const installDirectory = project.installDirectory ?? "";
+  const installPaths = installDirectory
+    ? (await readdir(join(directory, installDirectory))).filter((name) => INSTALL_FILES.has(name)).map((name) => `${installDirectory}/${name}`)
+    : files.map((file) => file.path).filter((path) => INSTALL_FILES.has(path));
+  const localPackageCommand = packageJson ? packageScriptCommand(packageJson.content, installPaths, project, packageDirectory) : null;
   const suggestedBuildCommand = localPackageCommand ?? project.suggestedBuildCommand;
   const fallbackDirectories = (project.kind === "electron" ? ["dist", "out"] : ["dist", "build"]).map((path) => [packageDirectory, path].filter(Boolean).join("/"));
   const artifactDirectories = project.artifactDirectories?.length ? project.artifactDirectories : fallbackDirectories;

@@ -60,11 +60,21 @@ The workflow runs the target project's own packaging command. That command execu
 
 | Project | Command |
 |---|---|
-| Electron with Electron Builder or Electron Forge | the project's own script whose last command is the packager's build step (`electron-builder [build]` or `electron-forge make`); otherwise `npx electron-builder --publish never` or `npx electron-forge make` |
-| Tauri | `npm run tauri -- build`, with the Linux WebKit prerequisites installed on the Ubuntu runner |
-| Anything else | whatever you pass with `--command`, plus `--artifact-dir` if the output directory is not detected |
+| Electron with Electron Builder or Electron Forge | the project's own script whose last command is the packager's build step (`electron-builder [build]` or `electron-forge make`); without such a script, `electron-builder --publish never` or `electron-forge make`, called through the project's package manager |
+| Tauri | the project's `tauri` script with `build` (`npm run tauri -- build` for an npm project), with the Linux WebKit prerequisites installed on the Ubuntu runner |
+| Anything else | whatever you pass with `--command`, run from the repository root, plus `--artifact-dir` if the output directory is not detected |
 
 Helper scripts are never chosen as the build command: `electron-builder install-app-deps` in a `postinstall` script does not count, because it does not build installers. Scripts that publish somewhere else (`--publish always`, `--publish=onTagOrDraft`) are skipped as well. For a script that calls Electron Builder directly, `--publish never` is appended, because inside CI Electron Builder otherwise tries to publish to an existing draft release and fails without a token.
+
+### Which package manager runs it
+
+Dependencies are installed and scripts are run with the project's own package manager; InstallerMarker does not assume npm, whose `npm ci` fails outright on a pnpm, Yarn, or Bun project. The manager is taken from `packageManager` in `package.json` (the corepack convention) first. Without it, the lockfile decides: `pnpm-lock.yaml`, `yarn.lock`, `bun.lock` or `bun.lockb`, and finally `package-lock.json` or `npm-shrinkwrap.json`, which projects often leave behind after switching. With a lockfile the install is frozen (`npm ci`, `pnpm install --frozen-lockfile`, `yarn install --frozen-lockfile`, `bun install --frozen-lockfile`); without one it is a plain `install`.
+
+The runners ship only npm and Yarn 1, so the workflow prepares the others before the build: `corepack enable` for pnpm and Yarn 2+, which then uses the version from `packageManager`, and `npm install --global bun` for Bun. When a project uses pnpm or Yarn 2+ without declaring a version, the workflow picks one: pnpm 9, which reads the same lockfile format as pnpm 10 and later but, unlike them, does not block dependency build scripts (Electron downloads its binary in a `postinstall` script), and Yarn 4, because the `latest` tag of `yarn` on npm is Yarn 1.
+
+How arguments are appended to a script depends on the manager. npm and Yarn 1 swallow the first `--` after the script name; pnpm and Yarn 2+ pass it on to the script, where Electron Builder and the Tauri CLI read it as the end of options and ignore everything after it. InstallerMarker therefore writes `npm run build -- --publish never` for npm and Yarn 1, and `pnpm run build --publish never` for pnpm, Yarn 2+, and Bun. Under Yarn 2+ without a packaging script it calls `yarn exec electron-builder`, because Plug'n'Play installs no `node_modules/.bin` for `npx` to find.
+
+In a monorepo, dependencies are installed where the workspace root is: at the repository root when the root has a `package.json`, followed by `cd` into the desktop package for the script. When the root has no `package.json` at all, as in a backend repository that carries a self-contained desktop app in a sub-directory, both the install and the script run inside that directory and its own lockfile decides the package manager. Every command starts from the repository root and carries its own `cd`; the workflow sets no working directory, so a custom `--command` needs `cd <package> &&` when it must run inside a package. `--dry-run` prints the resulting command for every platform and names the package manager, so review it before building.
 
 Linux builds run on the `ubuntu-24.04` runner instead of `ubuntu-latest`. From rpm 4.20 on, `rpmbuild` derives the build root from the package name and ignores the one that Electron Builder's bundled fpm passes on the command line, so `.rpm` builds fail on newer images. The older image also links native modules against an older glibc, which keeps AppImages runnable on more distributions. When the image lacks `rpmbuild`, Electron Builder builds install it first.
 
@@ -76,7 +86,7 @@ Installers are collected from the output directory the project configures in `pa
 
 **macOS builds are universal.** GitHub's macOS runners are arm64 machines, so a plain build would put arm64-only installers under the `macos-universal` name. InstallerMarker therefore asks for a universal build whenever it knows the packager: `--universal` for Electron Builder, `--arch universal` for Electron Forge, and `--target universal-apple-darwin` plus both Rust targets for Tauri. With a custom `--command` it cannot tell what gets built, so the collector checks file names instead: a macOS build fails when its installers declare a single architecture (`app-1.0.0-arm64.dmg`), and the x64 targets skip installers that declare another architecture (`win-ia32.exe`). This is a file-name check; the binaries are not inspected.
 
-Go, Rust, and Python projects therefore still need an explicit `--command`. One-command adapters for them are planned.
+Go, Rust, and Python projects therefore still need an explicit `--command`. One-command adapters for them are planned. This does not affect repositories whose root only describes a backend or a container (`go.mod`, `Dockerfile`): as long as exactly one desktop app lives in a sub-directory, `inspect` and `pack` find it.
 
 ## Publishing
 

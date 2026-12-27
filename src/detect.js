@@ -5,6 +5,54 @@ const TARGETS = [
 ];
 const DESKTOP_DIRECTORY = /(?:^|[._-])(?:apps?|desktop|client|electron|tauri|gui|shell|renderer)(?:$|[._-])/i;
 
+const LOCKFILE_NAMES = {
+  pnpm: ["pnpm-lock.yaml"],
+  yarn: ["yarn.lock"],
+  bun: ["bun.lock", "bun.lockb"],
+  npm: ["package-lock.json", "npm-shrinkwrap.json"]
+};
+const FROZEN_INSTALLS = {
+  npm: "npm ci",
+  pnpm: "pnpm install --frozen-lockfile",
+  yarn: "yarn install --frozen-lockfile",
+  bun: "bun install --frozen-lockfile"
+};
+
+// package.json 的 packageManager 字段（corepack 约定），例如 "pnpm@9.12.3+sha512.…"
+export function declaredPackageManager(manifest) {
+  const match = /^([a-z]+)@(\d[\w.]*)/i.exec(typeof manifest?.packageManager === "string" ? manifest.packageManager.trim() : "");
+  return match && Object.hasOwn(FROZEN_INSTALLS, match[1].toLowerCase()) ? { name: match[1].toLowerCase(), version: match[2] } : null;
+}
+
+// 按锁文件和 packageManager 字段决定安装与运行命令。npm ci 要求 package-lock.json，对 pnpm / yarn / bun
+// 项目会直接失败；迁移之后常残留旧的 package-lock.json，所以没有声明时 npm 排在最后。没有锁文件时无法冻结依赖
+export function packageManagerCommand(lockfilePaths, declared = null, { berryConfig = false } = {}) {
+  // 调用方给出的是安装目录下的路径，这里只比较文件名
+  const present = new Set(lockfilePaths.map((path) => path.slice(path.lastIndexOf("/") + 1)));
+  const declaredName = declared?.name?.toLowerCase() ?? null;
+  // packageManager 是显式声明，corepack 也会按它拒绝运行别的管理器，所以优先于可能是迁移后残留的锁文件
+  const tool = declaredName
+    ?? ["pnpm", "yarn", "bun"].find((name) => LOCKFILE_NAMES[name].some((lockfile) => present.has(lockfile)))
+    ?? "npm";
+  const locked = LOCKFILE_NAMES[tool].some((name) => present.has(name));
+  // Yarn 2+（Berry）：版本以 packageManager 为准，没声明时看 .yarnrc.yml 是否存在
+  const berry = tool === "yarn" && (declaredName === "yarn" ? Number.parseInt(declared.version, 10) >= 2 : berryConfig);
+  return {
+    tool,
+    version: declaredName === tool ? declared.version : null,
+    locked,
+    berry,
+    install: locked ? FROZEN_INSTALLS[tool] : `${tool} install`,
+    // Yarn 的任何版本都支持 yarn <script>，不必写 run
+    run: tool === "yarn" ? "yarn" : `${tool} run`,
+    // Yarn 2+ 的 PnP 模式没有 node_modules/.bin，npx 找不到依赖里的可执行文件
+    exec: berry ? "yarn exec" : "npx",
+    // 给脚本追加参数时的分隔：npm 与 Yarn 1 会吞掉脚本名后的第一个 --，pnpm、Yarn 2+、bun 则把它原样传给脚本，
+    // 而 electron-builder 这类工具遇到 -- 就停止解析选项。bun 未实测，不加分隔符在两种行为下都正确
+    separator: tool === "npm" || (tool === "yarn" && !berry) ? " -- " : " "
+  };
+}
+
 function isCompatibleArchitecture(name, targetId) {
   if (!targetId.endsWith("-x64")) return true;
   if (/(?:x86[-_]64|x64|amd64)/i.test(name)) return true;
@@ -39,7 +87,7 @@ function changeDirectory(directory) {
 // 显式要求发布到别处的脚本（--publish always 等）不能用：构建流程不发布任何东西，也没法可靠地覆盖它
 const EXTERNAL_PUBLISH = /(?:^|\s)--?(?:publish|p)[ =](?!never\b)\S+/i;
 
-function isPackagerBuild(command, packager) {
+export function isPackagerBuild(command, packager) {
   if (typeof command !== "string") return false;
   const last = command.split(/&&|\|\||[;|]/).map((part) => part.trim()).filter(Boolean).at(-1)?.replace(/^(?:npx|npm exec)\s+/, "");
   const [name, ...args] = last?.split(/\s+/) ?? [];
@@ -60,16 +108,32 @@ function configuredOutput(manifest, directory) {
   return within(directory, path);
 }
 
-function suggestedNpmBuildCommand(manifest, suggestedPackager, directory = "") {
+// 安装依赖和运行脚本可能不在同一个目录：workspace 在仓库根目录安装、再进入子包运行脚本；
+// 仓库根目录没有 package.json 时（后端仓库里带一个独立的前端应用），依赖只能在子包里安装
+function installAndRun(installDirectory, directory) {
+  const run = changeDirectory(directory && directory !== installDirectory ? directory : "");
+  return `${changeDirectory(installDirectory)}npm ci && ${run}npm run`;
+}
+
+function suggestedNpmBuildCommand(manifest, suggestedPackager, { directory = "", installDirectory = "" } = {}) {
   const scripts = manifest.scripts ?? {};
   const packagerScript = suggestedPackager
     ? Object.entries(scripts).find(([, command]) => isPackagerBuild(command, suggestedPackager))?.[0] ?? null
     : null;
   const script = packagerScript ?? ["dist", "make", "package", "build"].find((name) => scripts[name]);
-  return { command: script ? `npm ci && ${changeDirectory(directory)}npm run ${script}` : null, directPackagerScript: Boolean(packagerScript) };
+  return { command: script ? `${installAndRun(installDirectory, directory)} ${script}` : null, directPackagerScript: Boolean(packagerScript) };
 }
 
-function packageJsonDetails(content, directory = "") {
+// 安装目录里决定包管理器的文件：锁文件，加上说明用的是 Yarn 2+ 的 .yarnrc.yml。
+// 仓库树不一定拿得到（本地检查时自己读目录），拿不到时返回 undefined
+function installFilesIn(repositoryPaths, directory) {
+  if (!repositoryPaths) return undefined;
+  const prefix = directory ? `${directory}/` : "";
+  const names = new Set([...Object.values(LOCKFILE_NAMES).flat(), ".yarnrc.yml"]);
+  return repositoryPaths.filter((path) => path.startsWith(prefix) && names.has(path.slice(prefix.length)));
+}
+
+function packageJsonDetails(content, { directory = "", installDirectory = "", installFiles } = {}) {
   let manifest;
   try {
     manifest = JSON.parse(content);
@@ -84,17 +148,21 @@ function packageJsonDetails(content, directory = "") {
       ? "electron-forge"
       : null;
   if (names.includes("electron") || names.includes("electron-builder") || names.includes("@electron-forge/cli")) {
-    const build = suggestedNpmBuildCommand(manifest, suggestedPackager, directory);
+    const build = suggestedNpmBuildCommand(manifest, suggestedPackager, { directory, installDirectory });
+    const packageManager = declaredPackageManager(manifest);
     return {
       kind: "electron",
       strategy: "electron",
       evidence: directory ? `${directory}/package.json declares Electron tooling` : "package.json declares Electron tooling",
       ...(directory ? { directory } : {}),
+      ...(installDirectory ? { installDirectory } : {}),
+      ...(installFiles ? { installFiles } : {}),
       // 项目自己配置的输出目录优先，其后是 electron-builder 与 electron-forge 的默认目录
       artifactDirectories: [...new Set([configuredOutput(manifest, directory), "dist", "out"].filter(Boolean).map((path) => within(directory, path)))],
       ...(suggestedPackager ? { suggestedPackager } : {}),
       suggestedBuildCommand: build.command,
-      ...(build.directPackagerScript ? { directPackagerScript: true } : {})
+      ...(build.directPackagerScript ? { directPackagerScript: true } : {}),
+      ...(packageManager ? { packageManager } : {})
     };
   }
   return { kind: "node", strategy: "node", evidence: "package.json found" };
@@ -111,16 +179,25 @@ function tauriPackagerHint(content) {
   }
 }
 
-function tauriDetails(packageRoot, packageJsonContent, configPath) {
+function tauriDetails(packageRoot, packageJsonContent, configPath, { installDirectory = "", installFiles } = {}) {
   const suggestedPackager = tauriPackagerHint(packageJsonContent ?? "");
+  let packageManager;
+  try {
+    packageManager = packageJsonContent ? declaredPackageManager(JSON.parse(packageJsonContent)) : null;
+  } catch {
+    packageManager = null;
+  }
   return {
     kind: "tauri",
     strategy: "tauri",
     evidence: `${configPath} found`,
     ...(packageRoot ? { directory: packageRoot } : {}),
+    ...(installDirectory ? { installDirectory } : {}),
+    ...(installFiles ? { installFiles } : {}),
     artifactDirectories: [within(packageRoot, "src-tauri/target/release/bundle")],
     ...(suggestedPackager ? { suggestedPackager } : {}),
-    suggestedBuildCommand: `npm ci && ${changeDirectory(packageRoot)}npm run tauri -- build`
+    suggestedBuildCommand: `${installAndRun(installDirectory, packageRoot)} tauri -- build`,
+    ...(packageManager ? { packageManager } : {})
   };
 }
 
@@ -194,33 +271,44 @@ export function rankNestedDesktopManifests(paths) {
   });
 }
 
-function nestedDesktopCandidates(files) {
+// 嵌套应用的依赖在哪里安装：仓库根目录有 package.json 时它是 workspace 的根，否则只能在子包里安装
+function installDirectoryFor(files, packageDirectory) {
+  return files.has("package.json") ? "" : packageDirectory;
+}
+
+function nestedDesktopCandidates(files, repositoryPaths) {
   const byPath = new Map(files.map((file) => [file.path, file]));
   const candidates = [];
+  const install = (packageDirectory) => {
+    const installDirectory = installDirectoryFor(byPath, packageDirectory);
+    return { installDirectory, installFiles: installFilesIn(repositoryPaths, installDirectory) };
+  };
   for (const file of files) {
     if (isRootProjectFile(file.path)) continue;
     if (/\/src-tauri\/tauri\.conf\.json5?$/.test(file.path)) {
       const packageRoot = file.path.slice(0, file.path.indexOf("/src-tauri/"));
       if (!packageRoot) continue;
-      candidates.push(tauriDetails(packageRoot, byPath.get(`${packageRoot}/package.json`)?.content, file.path));
+      candidates.push(tauriDetails(packageRoot, byPath.get(`${packageRoot}/package.json`)?.content, file.path, install(packageRoot)));
       continue;
     }
     if (!file.path.endsWith("/package.json")) continue;
-    const details = packageJsonDetails(file.content, file.path.slice(0, file.path.lastIndexOf("/")));
+    const directory = file.path.slice(0, file.path.lastIndexOf("/"));
+    const details = packageJsonDetails(file.content, { directory, ...install(directory) });
     if (details.kind === "electron") candidates.push(details);
   }
   return candidates.sort((left, right) => String(left.directory).split("/").length - String(right.directory).split("/").length
     || String(left.directory).localeCompare(String(right.directory)));
 }
 
-function detectRootProject(files) {
+function detectRootProject(files, repositoryPaths) {
   const paths = new Set(files.map((file) => file.path));
   const file = (path) => files.find((item) => item.path === path);
+  const installFiles = installFilesIn(repositoryPaths, "");
   if (paths.has("src-tauri/tauri.conf.json") || paths.has("src-tauri/tauri.conf.json5")) {
     const configPath = paths.has("src-tauri/tauri.conf.json") ? "src-tauri/tauri.conf.json" : "src-tauri/tauri.conf.json5";
-    return tauriDetails("", file("package.json")?.content, configPath);
+    return tauriDetails("", file("package.json")?.content, configPath, { installFiles });
   }
-  if (paths.has("package.json")) return packageJsonDetails(file("package.json")?.content ?? "");
+  if (paths.has("package.json")) return packageJsonDetails(file("package.json")?.content ?? "", { installFiles });
   if (paths.has("go.mod")) return { kind: "go", strategy: "go-native", evidence: "go.mod found" };
   if (paths.has("Cargo.toml")) return { kind: "rust", strategy: "rust-native", evidence: "Cargo.toml found" };
   if (paths.has("pyproject.toml") || paths.has("requirements.txt") || paths.has("setup.py")) {
@@ -244,11 +332,18 @@ function isRootProjectFile(path) {
   return !path.includes("/") || /^src-tauri\/tauri\.conf\.json5?$/.test(path);
 }
 
-export function detectProject(files) {
-  const root = detectRootProject(files.filter((file) => isRootProjectFile(file.path)));
-  // 根目录看不出桌面应用时（monorepo 很常见）才到子包里找，而且必须恰好有一个候选才采信
-  if (root.kind !== "node" && root.kind !== "unknown") return root;
-  const candidates = nestedDesktopCandidates(files);
+export function isDesktopProject(project) {
+  return project.kind === "electron" || project.kind === "tauri";
+}
+
+// repositoryPaths 是仓库里的全部文件路径（本地检查时可以不传）：用来找安装目录里的锁文件
+export function detectProject(files, { repositoryPaths } = {}) {
+  const rootFiles = files.filter((file) => isRootProjectFile(file.path));
+  const root = detectRootProject(rootFiles, repositoryPaths);
+  // 根目录看不出桌面应用时（monorepo 很常见，根目录也可能只有 Dockerfile 或 go.mod）才到子包里找，
+  // 而且必须恰好有一个候选才采信
+  if (isDesktopProject(root)) return root;
+  const candidates = nestedDesktopCandidates(files, repositoryPaths);
   return candidates.length === 1 ? candidates[0] : root;
 }
 

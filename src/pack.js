@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { analyzeRepository } from "./analyze.js";
 import { runProcess } from "./build.js";
+import { packageManagerCommand } from "./detect.js";
 import { hashFile } from "./file-hash.js";
 import { parseGitHubUrl } from "./github.js";
 import { ghApi, ghJson, ghText, isTransientNetworkError } from "./gh.js";
@@ -49,32 +50,56 @@ function releaseVersion(tag, commit) {
   return tag ? tag.replace(/^[vV]/, "") : commit.slice(0, 7);
 }
 
+// 检测给出的建议命令按 npm 写成 "npm ci && cd app && npm run tauri -- build"：换成项目自己的包管理器
+function withPackageManager(command, manager) {
+  return command
+    .replace(/\bnpm ci(?=\s|&)/, manager.install)
+    .replace(/\bnpm run (\S+)( -- )?/g, (_, script, separator) => `${manager.run} ${script}${separator ? manager.separator : ""}`);
+}
+
+// 在安装目录里装好依赖、再进入子包之后执行命令（与 detect 的建议命令同一个顺序）
+function afterInstall(manager, project) {
+  const directory = project.directory ?? "";
+  const installDirectory = project.installDirectory ?? "";
+  const enter = installDirectory ? `cd ${installDirectory} && ` : "";
+  return `${enter}${manager.install} && ${directory && directory !== installDirectory ? `cd ${directory} && ` : ""}`;
+}
+
 // 按项目类型推导源码构建所需的信息；推导不出打包命令时明确要求评审人提供
-function createBuildSpec(project, { command, artifactDirectories, lockfiles }) {
+function createBuildSpec(project, { command, artifactDirectories, lockfiles, inspectedFiles }) {
   const directory = project.directory ?? "";
   const directories = artifactDirectories?.length
     ? artifactDirectories
     : project.artifactDirectories?.length
       ? project.artifactDirectories
       : ["dist", "build", "out", "release"];
+  // 依赖在 workspace 根目录或子包里安装：只用安装目录里的锁文件和 .yarnrc.yml 判断包管理器。
+  // 旧的分析报告没有 installFiles 时退回根目录的锁文件和已读取的文件
+  const installFiles = project.installFiles ?? (lockfiles ?? []).filter((item) => !item.path.includes("/")).map((item) => item.path);
+  const manager = packageManagerCommand(installFiles, project.packageManager ?? null, {
+    berryConfig: [...installFiles, ...(inspectedFiles ?? [])].some((path) => /(?:^|\/)\.yarnrc\.yml$/.test(path))
+  });
   let buildCommand = command;
+  let scriptCommand;
   let packager;
+  let fallback;
   if (!buildCommand) {
     packager = project.suggestedPackager;
     if (project.kind === "electron") {
       if (project.suggestedBuildCommand) {
+        scriptCommand = withPackageManager(project.suggestedBuildCommand, manager);
         // CI 环境里 electron-builder 默认会把产物发布到已有的草稿 Release，没有令牌时整个构建以失败告终；
         // 脚本以打包器本身结尾时，追加参数把发布显式关掉
         buildCommand = project.directPackagerScript && packager === "electron-builder"
-          ? `${project.suggestedBuildCommand} -- --publish never`
-          : project.suggestedBuildCommand;
-      } else if (packager === "electron-forge") {
-        buildCommand = "npm ci && npx electron-forge make";
-      } else if (packager === "electron-builder") {
-        buildCommand = "npm ci && npx electron-builder --publish never";
+          ? `${scriptCommand}${manager.separator}--publish never`
+          : scriptCommand;
+      } else if (packager === "electron-forge" || packager === "electron-builder") {
+        // 不设置工作目录，命令自己负责进入子包
+        fallback = packager;
+        buildCommand = `${afterInstall(manager, project)}${manager.exec} ${packager} ${packager === "electron-forge" ? "make" : "--publish never"}`;
       }
     } else if (project.kind === "tauri") {
-      buildCommand = project.suggestedBuildCommand;
+      buildCommand = withPackageManager(project.suggestedBuildCommand, manager);
     }
   }
   if (!buildCommand) {
@@ -83,29 +108,23 @@ function createBuildSpec(project, { command, artifactDirectories, lockfiles }) {
   if ([buildCommand, directory, ...directories].some((value) => EXPRESSION.test(value))) {
     throw new Error("The build command, working directory, and artifact directories must not contain GitHub Actions expressions.");
   }
-  const hasLockfile = (name) => lockfiles?.some((item) => item.path === name);
+  const needsNode = NODE_PROJECTS.has(project.kind) || /\b(?:npm|npx|yarn|pnpm|bun|node)\b/.test(buildCommand);
   return {
     strategy: BUILD_STRATEGIES.has(project.strategy) ? project.strategy : "custom",
     command: buildCommand,
     artifactDirectories: directories,
     ...(directory ? { directory } : {}),
     ...(packager ? { packager } : {}),
-    ...macBuildSpec(project, buildCommand, directories, command),
-    needsNode: NODE_PROJECTS.has(project.kind) || /\b(?:npm|npx|yarn|pnpm|node)\b/.test(buildCommand),
-    nodeCache: hasLockfile("package-lock.json") || hasLockfile("npm-shrinkwrap.json")
-      ? "npm"
-      : hasLockfile("yarn.lock")
-        ? "yarn"
-        : hasLockfile("pnpm-lock.yaml")
-          ? "pnpm"
-          : null,
+    ...(needsNode ? { packageManager: { tool: manager.tool, version: manager.version, berry: manager.berry } } : {}),
+    ...macBuildSpec(project, buildCommand, { scriptCommand, fallback, separator: manager.separator, directories, userCommand: command }),
+    needsNode,
     tauri: project.kind === "tauri"
   };
 }
 
 // macOS 目标名为 universal，而 GitHub 的 macOS runner 是 arm64：照默认配置构建只会得到 arm64 产物。
 // 能确定打包器时显式要求 universal 构建；自定义命令无法判断，交给收集脚本按文件名核对架构
-function macBuildSpec(project, buildCommand, directories, userCommand) {
+function macBuildSpec(project, buildCommand, { scriptCommand, fallback, separator, directories, userCommand }) {
   if (userCommand) return {};
   if (project.kind === "tauri") {
     // --target 会把产物移到按三元组命名的目录下
@@ -116,12 +135,11 @@ function macBuildSpec(project, buildCommand, directories, userCommand) {
     };
   }
   if (project.kind !== "electron") return {};
-  if (buildCommand === "npm ci && npx electron-builder --publish never") return { macCommand: `${buildCommand} --universal` };
-  if (buildCommand === "npm ci && npx electron-forge make") return { macCommand: `${buildCommand} --arch universal` };
-  if (project.directPackagerScript && buildCommand.startsWith(project.suggestedBuildCommand)) {
-    // npm 只把第一个 -- 之后的参数传给脚本，所以这里不再重复
-    const separator = buildCommand.includes(" -- ") ? " " : " -- ";
-    return { macCommand: `${buildCommand}${separator}${project.suggestedPackager === "electron-forge" ? "--arch universal" : "--universal"}` };
+  const universal = project.suggestedPackager === "electron-forge" ? "--arch universal" : "--universal";
+  if (fallback || (project.directPackagerScript && scriptCommand && buildCommand.startsWith(scriptCommand))) {
+    // 已经为 --publish never 分隔过一次的话，universal 参数跟在它后面即可
+    const glue = buildCommand === scriptCommand ? separator : " ";
+    return { macCommand: `${buildCommand}${glue}${universal}` };
   }
   return {};
 }
@@ -148,7 +166,12 @@ export function createPackPlan(report, { source = "auto", command, artifactDirec
         ? `upstream ${asset.name} has no SHA-256 digest`
         : `no upstream installer for this platform (${target?.reason ?? "target not assessed"})`;
     if (source === "release") throw new Error(`Cannot reuse an upstream installer for ${platform}: ${missing}. Use --source auto to build it instead.`);
-    build ??= createBuildSpec(project, { command, artifactDirectories, lockfiles: report.analysis.dependencies?.lockfiles });
+    build ??= createBuildSpec(project, {
+      command,
+      artifactDirectories,
+      lockfiles: report.analysis.dependencies?.lockfiles,
+      inspectedFiles: report.analysis.inspectedFiles
+    });
     return { platform, origin: "build", reason: missing };
   });
   return {
@@ -504,7 +527,11 @@ export function formatPackPlan(plan, format = "text") {
     const command = target.platform === "macos-universal" ? plan.build.macCommand ?? plan.build.command : plan.build.command;
     lines.push(`  ${target.platform.padEnd(16)} build     ${command}${target.reason ? `  [${target.reason}]` : ""}`);
   }
-  if (plan.build) lines.push(`Build strategy: ${plan.build.strategy}; artifact directories: ${plan.build.artifactDirectories.join(", ")}`);
+  if (plan.build) {
+    const { packageManager } = plan.build;
+    const manager = packageManager ? `; package manager: ${packageManager.tool}${packageManager.version ? ` ${packageManager.version}` : ""}` : "";
+    lines.push(`Build strategy: ${plan.build.strategy}${manager}; artifact directories: ${plan.build.artifactDirectories.join(", ")}`);
+  }
   return lines.join("\n");
 }
 

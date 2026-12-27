@@ -42,6 +42,15 @@ require (
   assert.equal(inventory.skipped[0].path, "setup.py");
 });
 
+test("bun lockfiles are reported as npm lockfiles for package.json", () => {
+  const inventory = extractDependencyInventory([{ path: "package.json", content: JSON.stringify({ name: "sample" }) }], { paths: ["package.json", "bun.lock", "bun.lockb"] });
+  assert.deepEqual(inventory.lockfiles, [
+    { path: "bun.lock", kind: "bun-lock", ecosystem: "npm", manifests: ["package.json"] },
+    { path: "bun.lockb", kind: "bun-lock", ecosystem: "npm", manifests: ["package.json"] }
+  ]);
+  assert.equal(inventory.manifests[0].locked, true);
+});
+
 test("extracts dependency inventory from Cargo.toml and requirements.txt", () => {
   const inventory = extractDependencyInventory([
     {

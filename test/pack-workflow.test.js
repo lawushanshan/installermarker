@@ -20,10 +20,14 @@ function build(overrides = {}) {
     artifactDirectories: ["dist", "out"],
     directory: "apps/client",
     needsNode: true,
-    nodeCache: "npm",
     tauri: false,
     ...overrides
   };
+}
+
+// 真实的构建规格只在需要 Node 时带 packageManager
+function packageManager(overrides) {
+  return build({ packageManager: { tool: "pnpm", version: null, berry: false }, ...overrides });
 }
 
 function stepsFor(targets, spec) {
@@ -63,7 +67,8 @@ test("pack workflow runs a read-only matrix on native runners with pinned action
   }
   const buildStep = parsed.jobs.build.steps.find((step) => step.name === "Build");
   assert.equal(buildStep.run, "${{ matrix.command }}");
-  assert.equal(buildStep["working-directory"], "apps/client");
+  // 命令自己负责进入子目录，安装依赖则必须在仓库根目录：再设置工作目录会让 cd 重复
+  assert.equal(buildStep["working-directory"], undefined);
   const collect = parsed.jobs.build.steps.find((step) => step.name === "Collect installers");
   assert.match(collect.run, /node "\$RUNNER_TEMP\/installermarker-collect\.cjs" "\$\{\{ matrix\.target \}\}" "\$RUNNER_TEMP\/installermarker-artifacts"$/);
   assert.equal(collect.env.INSTALLERMARKER_SOURCE_COMMIT, source.commit);
@@ -71,8 +76,37 @@ test("pack workflow runs a read-only matrix on native runners with pinned action
   assert.equal(collect.env.INSTALLERMARKER_COMMAND, "${{ matrix.command }}");
   assert.equal(collect.env.INSTALLERMARKER_ARTIFACT_DIRECTORIES, "${{ matrix.directories }}");
   assert.equal(collect.env.INSTALLERMARKER_STARTED_AT, startedAt);
-  assert.equal(parsed.jobs.build.steps.find((step) => String(step.uses).startsWith("actions/setup-node")).with.cache, "npm");
+  // npm 是 runner 自带的，不需要准备包管理器；也不开启依赖缓存，临时分支上的缓存不会被再次读取
+  assert.equal(parsed.jobs.build.steps.some((step) => /Set up/.test(step.name ?? "")), false);
+  assert.deepEqual(parsed.jobs.build.steps.find((step) => String(step.uses).startsWith("actions/setup-node")).with, { "node-version": "22" });
   assert.doesNotMatch(text, /secrets\./);
+});
+
+test("the workflow prepares package managers the runner does not ship, using the version the project declares", () => {
+  const setup = (overrides) => stepsFor(["windows-x64"], packageManager(overrides)).filter((step) => String(step.name ?? "").startsWith("Set up"));
+  const names = (steps) => steps.map((step) => step.name);
+
+  // npm 与 Yarn 1 是 runner 自带的
+  assert.deepEqual(setup({ packageManager: { tool: "npm", version: "10.9.2", berry: false } }), []);
+  assert.deepEqual(setup({ packageManager: { tool: "yarn", version: "1.22.22", berry: false } }), []);
+  assert.deepEqual(setup({ packageManager: { tool: "yarn", version: null, berry: false } }), []);
+  // 声明了版本：corepack 按 package.json 的 packageManager 字段取
+  assert.deepEqual(setup({ packageManager: { tool: "pnpm", version: "10.33.4", berry: false } }), [{ name: "Set up pnpm", run: "corepack enable" }]);
+  assert.deepEqual(setup({ packageManager: { tool: "yarn", version: "4.17.0", berry: true } }), [{ name: "Set up yarn", run: "corepack enable" }]);
+  // 没声明版本时指定一个：pnpm 9 与 Yarn 4（registry 上 yarn 的 latest 标签是 Yarn 1）
+  assert.deepEqual(setup({ packageManager: { tool: "pnpm", version: null, berry: false } }), [{ name: "Set up pnpm", run: "corepack enable && corepack prepare pnpm@9 --activate" }]);
+  assert.deepEqual(setup({ packageManager: { tool: "yarn", version: null, berry: true } }), [{ name: "Set up yarn", run: "corepack enable && corepack prepare yarn@4 --activate" }]);
+  assert.deepEqual(setup({ packageManager: { tool: "bun", version: "1.3.4", berry: false } }), [{ name: "Set up bun", run: "npm install --global bun" }]);
+
+  // 准备步骤紧跟 setup-node、先于构建；不需要 Node 的项目没有这些步骤
+  const steps = stepsFor(["windows-x64"], packageManager({ packageManager: { tool: "pnpm", version: null, berry: false } }));
+  assert.deepEqual(names(steps).filter(Boolean), ["Set up pnpm", "Build", "Collect installers"]);
+  const index = (prefix) => steps.findIndex((step) => String(step.uses ?? step.name).startsWith(prefix));
+  assert.ok(index("actions/setup-node") === 1 && index("Set up pnpm") === 2 && index("Build") === 3);
+  const python = stepsFor(["windows-x64"], packageManager({ strategy: "python-native", command: "python -m briefcase package", directory: "", needsNode: false, tauri: false }));
+  assert.equal(python.some((step) => String(step.uses ?? step.name).startsWith("Set up")), false);
+  // 旧的构建规格没有 packageManager 字段也不会出错
+  assert.equal(stepsFor(["windows-x64"], build({ packageManager: undefined })).some((step) => String(step.name).startsWith("Set up")), false);
 });
 
 test("the macOS matrix entry carries its own universal command, directories, and preparation step", () => {
@@ -83,7 +117,6 @@ test("the macOS matrix entry carries its own universal command, directories, and
     artifactDirectories: ["src-tauri/target/release/bundle"],
     macArtifactDirectories: ["src-tauri/target/universal-apple-darwin/release/bundle", "src-tauri/target/release/bundle"],
     directory: "",
-    nodeCache: null,
     tauri: true
   });
   const parsed = parse(formatPackWorkflow(createPackWorkflow({ targets: ["windows-x64", "macos-universal"], build: spec, source, startedAt })));
@@ -112,12 +145,12 @@ test("electron-builder builds make sure rpmbuild exists; other builders get no s
 });
 
 test("tauri builds install Linux prerequisites and custom commands skip the Node setup", () => {
-  const tauri = stepsFor(["linux-x64"], build({ strategy: "tauri", command: "npm ci && npm run tauri -- build", artifactDirectories: ["src-tauri/target/release/bundle"], directory: "", nodeCache: null, tauri: true }));
+  const tauri = stepsFor(["linux-x64"], build({ strategy: "tauri", command: "npm ci && npm run tauri -- build", artifactDirectories: ["src-tauri/target/release/bundle"], directory: "", tauri: true }));
   assert.ok(tauri.some((step) => step.name === "Install Linux desktop build prerequisites"));
   assert.equal(tauri.find((step) => String(step.uses).startsWith("actions/setup-node")).with.cache, undefined);
   assert.equal(tauri.find((step) => step.name === "Build")["working-directory"], undefined);
 
-  const python = stepsFor(["linux-x64"], build({ strategy: "python-native", command: "python -m briefcase package", artifactDirectories: ["dist"], directory: "", needsNode: false, nodeCache: null }));
+  const python = stepsFor(["linux-x64"], build({ strategy: "python-native", command: "python -m briefcase package", artifactDirectories: ["dist"], directory: "", needsNode: false }));
   assert.equal(python.some((step) => String(step.uses).startsWith("actions/setup-node")), false);
   assert.equal(python.some((step) => step.name === "Install Linux desktop build prerequisites"), false);
 });
@@ -136,7 +169,7 @@ test("the embedded collector publishes verified build artifacts", async () => {
     // electron-builder 解包目录里的 .exe 是程序本体，不是安装包
     await writeFile(join(workspace, "dist", "win-unpacked", "widget.exe"), "application binary");
     await writeFile(join(workspace, "dist", "win-unpacked", "resources", "helper.exe"), "helper binary");
-    const spec = build({ command: "npm run dist", artifactDirectories: ["dist", "missing"], directory: "", nodeCache: null });
+    const spec = build({ command: "npm run dist", artifactDirectories: ["dist", "missing"], directory: "" });
     const steps = stepsFor(["windows-x64"], spec);
     await writeFile(join(workspace, "collect.cjs"), embeddedCollector(steps));
     const env = { PATH: process.env.PATH, ...runnerEnv(["windows-x64"], spec) };
@@ -167,7 +200,7 @@ test("the embedded collector keeps the target's architecture label honest", asyn
   const workspace = await mkdtemp(join(tmpdir(), "installermarker-pack-architecture-"));
   try {
     await mkdir(join(workspace, "dist"));
-    const spec = build({ command: "npm run dist", artifactDirectories: ["dist"], directory: "", nodeCache: null });
+    const spec = build({ command: "npm run dist", artifactDirectories: ["dist"], directory: "" });
     await writeFile(join(workspace, "collect.cjs"), embeddedCollector(stepsFor(["macos-universal"], spec)));
     let runCount = 0;
     const collect = async (platform) => {
