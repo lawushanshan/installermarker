@@ -45,7 +45,7 @@ jobs:
       - name: Install installermarker
         run: |
           # 从 GitHub Release 安装（npm 发布后可改为 npm install -g installermarker）
-          npm install -g https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz
+          npm install -g https://github.com/lawushanshan/installermarker/releases/download/v0.3.1/installermarker-0.3.1.tgz
 
       - name: Determine repository
         id: repo

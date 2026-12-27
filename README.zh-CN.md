@@ -29,7 +29,7 @@ Inspect 模式不会克隆目标仓库、安装其依赖或执行其代码。提
 通过当前 GitHub Release 安装：
 
 ```bash
-npm install --global https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz
+npm install --global https://github.com/lawushanshan/installermarker/releases/download/v0.3.1/installermarker-0.3.1.tgz
 ```
 
 可使用 `installermarker --version` 查看当前安装的 CLI 版本。启用 npm 发布后，也可以使用 `npx installermarker` 运行相同命令。
@@ -37,12 +37,12 @@ npm install --global https://github.com/lawushanshan/installermarker/releases/do
 需要下载到本地后再安装时，可先验证 Release 附带的 SHA-256 校验文件：
 
 ```bash
-curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz
-curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz.sha256
-sha256sum -c installermarker-0.3.0.tgz.sha256 # Linux
-shasum -a 256 -c installermarker-0.3.0.tgz.sha256 # macOS
-gh attestation verify ./installermarker-0.3.0.tgz --repo lawushanshan/installermarker
-npm install --global ./installermarker-0.3.0.tgz
+curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.1/installermarker-0.3.1.tgz
+curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.1/installermarker-0.3.1.tgz.sha256
+sha256sum -c installermarker-0.3.1.tgz.sha256 # Linux
+shasum -a 256 -c installermarker-0.3.1.tgz.sha256 # macOS
+gh attestation verify ./installermarker-0.3.1.tgz --repo lawushanshan/installermarker
+npm install --global ./installermarker-0.3.1.tgz
 ```
 
 ```bash

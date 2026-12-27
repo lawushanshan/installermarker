@@ -2,7 +2,7 @@
 
 All notable changes to InstallerMarker are documented here. Versions follow Semantic Versioning.
 
-## Unreleased
+## 0.3.1 - 2026-12-27
 
 - `pack` and the local `package` command now use the project's own package manager instead of assuming npm, whose `npm ci` fails on pnpm, Yarn, and Bun projects. The manager comes from `packageManager` in `package.json` first and then from the lockfile; installs are frozen when a lockfile exists. The temporary workflow prepares the managers the runners lack: `corepack enable` for pnpm and Yarn 2+, `npm install --global bun` for Bun, choosing pnpm 9 or Yarn 4 when a project declares no version. `--dry-run` names the package manager it will use.
 - Arguments are appended to scripts the way each package manager passes them. npm and Yarn 1 swallow the first `--` after the script name; pnpm and Yarn 2+ pass it on, where Electron Builder and the Tauri CLI treat it as the end of options, so `--publish never` and `--target universal-apple-darwin` would have been ignored. Yarn 2+ projects call `yarn exec` instead of `npx`, which cannot find binaries under Plug'n'Play.
