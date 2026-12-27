@@ -91,7 +91,7 @@ Slow networks can also raise the installer download timeout for `materialize` (d
 
 `installermarker pack <github-url>` produces a verified bundle in `dist/<repository>`: platforms whose latest GitHub Release already ships a digest-pinned installer are downloaded and verified, and the remaining platforms are built from source on GitHub-hosted runners in your fork. `installermarker publish <bundle> --repo <owner/repo> --release-tag <tag> --yes` uploads the bundle to a draft GitHub Release and checks every uploaded asset against its SHA-256; add `--public` to publish it.
 
-Building a platform requires the GitHub CLI (`gh auth login`). On Node.js 22 and earlier the built-in downloader cannot use a proxy; `pack` downloads through `gh`, which honors `HTTPS_PROXY`. Start with `installermarker pack <url> --dry-run` to see the plan, and see [pack and distribute](docs/pack.md).
+Building a platform requires the GitHub CLI (`gh auth login`). On Node.js 22 and earlier the built-in downloader cannot use a proxy; `pack` downloads upstream installers through `gh` and build artifacts in parallel ranges with `curl`, both of which honor `HTTPS_PROXY`, and checks each artifact against the SHA-256 digest GitHub publishes for it. Start with `installermarker pack <url> --dry-run` to see the plan, and see [pack and distribute](docs/pack.md).
 
 ## Examples
 

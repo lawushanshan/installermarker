@@ -41,6 +41,24 @@ test("reads the materialize download timeout from the environment", () => {
   }
 });
 
+test("reads the parallel download connection count from the environment for pack only", () => {
+  const previous = process.env.INSTALLERMARKER_DOWNLOAD_CONNECTIONS;
+  try {
+    delete process.env.INSTALLERMARKER_DOWNLOAD_CONNECTIONS;
+    assert.equal(parseArguments(["pack", "https://github.com/acme/widget"]).downloadConnections, undefined);
+    process.env.INSTALLERMARKER_DOWNLOAD_CONNECTIONS = "16";
+    assert.equal(parseArguments(["pack", "https://github.com/acme/widget", "--dry-run"]).downloadConnections, 16);
+    assert.equal(parseArguments(["materialize", "recipe.json", "--output-dir", "out"]).downloadConnections, undefined);
+    process.env.INSTALLERMARKER_DOWNLOAD_CONNECTIONS = "0";
+    assert.throws(() => parseArguments(["pack", "https://github.com/acme/widget"]), /INSTALLERMARKER_DOWNLOAD_CONNECTIONS must be an integer between 1 and 32/);
+    process.env.INSTALLERMARKER_DOWNLOAD_CONNECTIONS = "33";
+    assert.throws(() => parseArguments(["pack", "https://github.com/acme/widget"]), /INSTALLERMARKER_DOWNLOAD_CONNECTIONS/);
+  } finally {
+    if (previous === undefined) delete process.env.INSTALLERMARKER_DOWNLOAD_CONNECTIONS;
+    else process.env.INSTALLERMARKER_DOWNLOAD_CONNECTIONS = previous;
+  }
+});
+
 test("accepts SSH GitHub URLs", () => {
   assert.deepEqual(parseGitHubUrl("git@github.com:acme/widget.git"), { owner: "acme", repository: "widget" });
 });

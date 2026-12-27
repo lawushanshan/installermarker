@@ -277,9 +277,15 @@ installermarker pack <url> --command "npm ci && npm run build:linux" --artifact-
 
 macOS runner 有时会排队十几分钟才开始，这是 GitHub 的容量问题，不是构建失败；需要更长等待时用 `--timeout-minutes` 调整。
 
+### 提示：Downloading … with the GitHub CLI instead: …
+
+**原因**：`pack` 默认用 `curl` 分块并行下载构建产物，并与 GitHub 公布的 digest 比对；冒号后面写的是这次为什么走不了这条路，于是退回了 `gh` 的单连接下载。常见原因：没有安装 `curl`；这台机器上没有 `unzip`、`tar` 或 `python3` 中的任何一个；产物没有 digest。
+
+**解决方案**：下载仍然会完成，只是慢。想恢复并行下载，按提示补上缺少的工具后重新运行。
+
 ### 错误：Downloading … did not finish within … on this network
 
-**原因**：构建产物（每个平台常有 60–200 MB）在当前网络上下载过慢。Actions 产物存放在 Azure 存储上，部分网络对它的限速比 GitHub 的其他主机严重得多，使用代理也不一定有帮助。
+**原因**：构建产物（每个平台常有 60–200 MB）在当前网络上下载过慢。Actions 产物存放在 Azure 存储上，部分网络对它的限速比 GitHub 的其他主机严重得多。`pack` 用多个连接并行下载来绕开单连接限速，退回 `gh` 的单连接下载（见上一条提示）或者连接数不够时会明显变慢。
 
 **解决方案**：
 
@@ -287,8 +293,11 @@ macOS runner 有时会排队十几分钟才开始，这是 GitHub 的容量问�
 # 1. 调大下载超时（默认 600000ms），让它慢慢下完
 INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS=7200000 installermarker pack <url>
 
-# 2. 网络需要代理时设置 HTTPS_PROXY，gh 会读取它
+# 2. 网络需要代理时设置 HTTPS_PROXY，curl 和 gh 都会读取它
 HTTPS_PROXY=http://127.0.0.1:7890 installermarker pack <url>
+
+# 3. 带宽充足时增加连接数（默认 8，最多 32）
+INSTALLERMARKER_DOWNLOAD_CONNECTIONS=16 installermarker pack <url>
 ```
 
 ### 错误：Tag … already exists in … and points to …, not to the packaged commit …

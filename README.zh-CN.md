@@ -91,7 +91,7 @@ INSTALLERMARKER_TIMEOUT_MS=60000 installermarker https://github.com/owner/reposi
 
 `installermarker pack <github-url>` 在 `dist/<仓库名>` 生成一个经过校验的安装包集合：最新 GitHub Release 已提供带 digest 安装包的平台直接下载校验，其余平台在你自己的 fork 里用 GitHub 托管的 runner 从源码构建。`installermarker publish <安装包集合目录> --repo <owner/repo> --release-tag <tag> --yes` 把它上传为 GitHub Release 草稿，并逐个核对上传资产的 SHA-256；加 `--public` 才会对外公开。
 
-构建某个平台需要 GitHub CLI（`gh auth login`）。Node.js 22 及更早版本的内置下载不支持代理；`pack` 通过会读取 `HTTPS_PROXY` 的 `gh` 下载。可以先用 `installermarker pack <url> --dry-run` 查看计划，详见[打包与分发说明](docs/pack.zh-CN.md)。
+构建某个平台需要 GitHub CLI（`gh auth login`）。Node.js 22 及更早版本的内置下载不支持代理；`pack` 通过会读取 `HTTPS_PROXY` 的 `gh` 下载上游安装包，用 `curl` 分块并行下载构建产物，并与 GitHub 公布的 SHA-256 digest 比对。可以先用 `installermarker pack <url> --dry-run` 查看计划，详见[打包与分发说明](docs/pack.zh-CN.md)。
 
 ## 示例
 

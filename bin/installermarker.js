@@ -206,6 +206,7 @@ async function main() {
         token: options.token,
         timeoutMs: options.timeoutMs,
         downloadTimeoutMs: options.downloadTimeoutMs,
+        connections: options.downloadConnections,
         source: options.source,
         command: options.buildCommand,
         artifactDirectories: options.artifactDirectory,

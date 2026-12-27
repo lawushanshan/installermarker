@@ -4,9 +4,12 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runProcess } from "../src/build.js";
 import { hashFile } from "../src/file-hash.js";
 import { createPackPlan, formatPackPlan, packRepository } from "../src/pack.js";
 import { verifyArtifactDirectory } from "../src/verify.js";
+import { fakeCurl } from "../test-support/curl.js";
+import { extractorAvailable, makeZip } from "../test-support/zip.js";
 
 const COMMIT = "a".repeat(40);
 const TREE = "b".repeat(40);
@@ -260,13 +263,11 @@ function fakeGitHub(payload, { lockfile = "package-lock.json", packageManager } 
 
 const BUILT_NAMES = { "windows-x64": "widget-setup.exe", "linux-x64": "widget.AppImage" };
 
-async function writeBuiltPlatform(directory, platform, { exclusive = false } = {}) {
+// runner 上的收集脚本留下的文件：一个安装包和它的清单
+function builtPlatformFiles(platform) {
   const name = BUILT_NAMES[platform];
   const payload = Buffer.from(`built ${platform}`);
-  const flag = exclusive ? "wx" : "w";
-  await mkdir(directory, { recursive: true });
-  await writeFile(join(directory, name), payload, { flag });
-  await writeFile(join(directory, "build-artifacts.json"), `${JSON.stringify({
+  const manifest = `${JSON.stringify({
     schemaVersion: 1,
     source: { repository: "https://github.com/acme/widget", commit: COMMIT, license: "MIT" },
     build: { strategy: "electron", command: "npm ci && npm run dist", platform },
@@ -277,13 +278,21 @@ async function writeBuiltPlatform(directory, platform, { exclusive = false } = {
       runner: { nodeVersion: "v22.0.0", platform: "linux", arch: "x64" }
     },
     artifacts: [{ platform, name, size: payload.length, sha256: sha256(payload), sourcePath: `dist/${name}` }]
-  }, null, 2)}\n`);
+  }, null, 2)}\n`;
+  return [[name, payload], ["build-artifacts.json", Buffer.from(manifest)]];
+}
+
+async function writeBuiltPlatform(directory, platform, { exclusive = false } = {}) {
+  await mkdir(directory, { recursive: true });
+  for (const [name, payload] of builtPlatformFiles(platform)) {
+    await writeFile(join(directory, name), payload, { flag: exclusive ? "wx" : "w" });
+  }
 }
 
 // 假的 gh：记录每次调用，按 Git Data API 的顺序返回固定的对象 SHA。
 // networkFailures 让指定操作先失败几次：真实 gh 把网络原因写在 stderr 最后一行（不带 gh: 前缀），
 // 且不会覆盖已存在的文件，所以中断的下载必须清理后才能重试
-function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = true, dmg = Buffer.from("upstream dmg"), networkFailures = {} } = {}) {
+function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = true, dmg = Buffer.from("upstream dmg"), networkFailures = {}, artifacts } = {}) {
   const calls = [];
   const bodies = {};
   const timeouts = {};
@@ -315,7 +324,8 @@ function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = tr
     const [kind, sub] = args;
     if (kind === "api") {
       const method = args[2];
-      const path = args[3];
+      // 不带 --method 的 GET 只有路径一个参数
+      const path = args[3] ?? sub;
       const input = args.includes("--input") ? args[args.indexOf("--input") + 1] : undefined;
       const body = input ? JSON.parse(await readFile(input, "utf8")) : undefined;
       if (method === "POST" && path === "repos/acme/widget/forks") {
@@ -325,6 +335,12 @@ function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = tr
       if (path === "repos/alice/widget") {
         await drop("forkLookup", `Get "https://api.github.com/repos/alice/widget": ${TIMEOUT}`);
         return { stdout: "{}", stderr: "" };
+      }
+      // 构建产物的清单。默认不带摘要：这样的产物没法并行下载，pack 应当退回 gh run download
+      if (path === "repos/alice/widget/actions/runs/4242/artifacts") {
+        await drop("artifactList", `Get "https://api.github.com/repos/alice/widget/actions/runs/4242/artifacts": ${TIMEOUT}`);
+        const listed = artifacts ?? Object.keys(BUILT_NAMES).map((platform, id) => ({ id, name: `installermarker-pack-${platform}` }));
+        return { stdout: JSON.stringify({ artifacts: listed }), stderr: "" };
       }
       if (path.endsWith("/actions/permissions")) return { stdout: "", stderr: "" };
       if (path.endsWith("/git/blobs")) { bodies.blob = body; return { stdout: JSON.stringify({ sha: "f".repeat(40) }), stderr: "" }; }
@@ -384,16 +400,23 @@ async function withScratch(run) {
   }
 }
 
-function harness({ payload = Buffer.from("upstream dmg"), jobs = SUCCESSFUL_JOBS, runStates, available, downloaded, networkFailures, lockfile, packageManager } = {}) {
+// 没有摘要时 pack 不该尝试并行下载
+async function unexpectedCurl() {
+  throw new Error("curl must not be used while GitHub publishes no digest");
+}
+
+function harness({ payload = Buffer.from("upstream dmg"), jobs = SUCCESSFUL_JOBS, runStates, available, downloaded, networkFailures, lockfile, packageManager, artifacts, curl = unexpectedCurl } = {}) {
   const github = fakeGitHub(payload, { lockfile, packageManager });
-  const gh = fakeGh({ jobs, runStates, available, dmg: downloaded ?? payload, networkFailures });
+  const gh = fakeGh({ jobs, runStates, available, dmg: downloaded ?? payload, networkFailures, artifacts });
   let now = 1_700_000_000_000;
   return {
     github,
     gh,
     options: {
       fetch: github.fetch,
-      run: gh.run,
+      // gh 之外的那些调用是解压工具，交给真实的进程执行
+      run: (command, args, init) => (command === "gh" ? gh.run(command, args, init) : runProcess(command, args, init)),
+      curl,
       clock: () => now,
       sleep: async (ms) => { now += ms; },
       pollMs: 15_000,
@@ -412,12 +435,15 @@ test("pack builds missing platforms in a fork, reuses upstream installers, and w
   assert.deepEqual(result.bundle.platforms.map((platform) => `${platform.platform}:${platform.origin}`), ["windows-x64:build", "macos-universal:release", "linux-x64:build"]);
   assert.equal((await verifyArtifactDirectory(output)).artifacts.length, 3);
   assert.deepEqual(result.warnings, []);
-  // 等待期间向用户报告进展：fork、运行页面、下载。远端构建与上游下载并行进行，所以不比较顺序
+  // 等待期间向用户报告进展：fork、运行页面、下载，以及没有摘要的产物为什么改用 GitHub CLI 下载。
+  // 远端构建与上游下载并行进行，所以不比较顺序
   assert.deepEqual([...progress].sort(), [
     "Building in fork alice/widget",
+    "Downloading build artifacts for windows-x64, linux-x64",
+    "Downloading installermarker-pack-linux-x64 with the GitHub CLI instead: GitHub does not publish a SHA-256 digest for this artifact.",
+    "Downloading installermarker-pack-windows-x64 with the GitHub CLI instead: GitHub does not publish a SHA-256 digest for this artifact.",
     "Downloading upstream widget.dmg for macos-universal",
-    "Workflow run started: https://github.com/alice/widget/actions/runs/4242",
-    "Downloading build artifacts for windows-x64, linux-x64"
+    "Workflow run started: https://github.com/alice/widget/actions/runs/4242"
   ].sort());
 
   const lines = (await readFile(join(output, "SHA256SUMS"), "utf8")).trim().split("\n");
@@ -464,6 +490,71 @@ test("the pushed workflow prepares the project's package manager and runs every 
   assert.doesNotMatch(workflow, /npm ci|working-directory/);
   // 临时分支上的依赖缓存不会被再次读取
   assert.doesNotMatch(workflow, /cache:/);
+}));
+
+// 带摘要的产物清单，以及内存里的产物 zip：假的 curl 按区间从里面切出内容
+function listedArtifacts(adjust = () => ({})) {
+  const platforms = Object.keys(BUILT_NAMES);
+  const zips = new Map(platforms.map((platform, index) => [String(index + 11), makeZip(builtPlatformFiles(platform))]));
+  const artifacts = platforms.map((platform, index) => ({
+    id: index + 11,
+    name: `installermarker-pack-${platform}`,
+    digest: `sha256:${sha256(zips.get(String(index + 11)))}`,
+    size_in_bytes: zips.get(String(index + 11)).length,
+    ...adjust(index)
+  }));
+  const fake = fakeCurl((location) => zips.get(/\/artifacts\/(\d+)\?/.exec(location)[1]));
+  return { artifacts, curl: fake.curl, requests: fake.requests };
+}
+
+test("artifacts with a published digest are downloaded in parallel ranges and never through gh run download", async (t) => {
+  if (!(await extractorAvailable())) return t.skip("none of unzip, tar, python3 is installed");
+  await withScratch(async (directory) => {
+    const output = join(directory, "bundle");
+    const { artifacts, curl, requests } = listedArtifacts();
+    const { gh, options } = harness({ artifacts, curl });
+    const result = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output, targets: ["windows-x64", "linux-x64"] });
+    // 复用了 gh 的登录去解析下载地址
+    assert.equal(gh.calls.filter((args) => args[0] === "auth").length, 1);
+    assert.deepEqual(gh.downloads(), [], "the single-connection GitHub CLI download is not used");
+    assert.equal((await verifyArtifactDirectory(output)).artifacts.length, 2);
+    assert.deepEqual(result.warnings, []);
+    // 每个产物一次取地址、一次探测、一次分块（产物很小，只有一块）；令牌只出现在取地址的请求里
+    assert.equal(requests.length, 6);
+    const authorized = requests.filter((options) => options.some(([key, value]) => key === "header" && value === "Authorization: Bearer ghp_fake_login_token"));
+    assert.equal(authorized.length, 2);
+    assert.ok(authorized.every((options) => options[0][1].startsWith("https://api.github.com/repos/alice/widget/actions/artifacts/")));
+  });
+});
+
+test("a parallel download that disagrees with GitHub's digest is repeated through the GitHub CLI and reported", async (t) => {
+  if (!(await extractorAvailable())) return t.skip("none of unzip, tar, python3 is installed");
+  await withScratch(async (directory) => {
+    const output = join(directory, "bundle");
+    const { artifacts, curl } = listedArtifacts((index) => (index === 0 ? { digest: `sha256:${"0".repeat(64)}` } : {}));
+    const { gh, options } = harness({ artifacts, curl });
+    const result = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output, targets: ["windows-x64", "linux-x64"] });
+    assert.deepEqual(gh.downloads(), ["installermarker-pack-windows-x64"]);
+    assert.deepEqual(result.warnings, ["The parallel download of installermarker-pack-windows-x64 did not match the SHA-256 digest GitHub publishes for it. It was downloaded again with the GitHub CLI."]);
+    assert.equal((await verifyArtifactDirectory(output)).artifacts.length, 2);
+  });
+});
+
+test("when the artifact storage ignores range requests, downloads fall back to the GitHub CLI and say why", async () => withScratch(async (directory) => {
+  const output = join(directory, "bundle");
+  const { artifacts } = listedArtifacts();
+  const fake = fakeCurl(() => Buffer.alloc(16), { honorRange: false });
+  const { curl } = fake;
+  const progress = [];
+  const { gh, options } = harness({ artifacts, curl });
+  const result = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output, targets: ["windows-x64", "linux-x64"], progress: (message) => progress.push(message) });
+  assert.deepEqual(gh.downloads(), ["installermarker-pack-windows-x64", "installermarker-pack-linux-x64"]);
+  assert.deepEqual(result.warnings, []);
+  assert.equal((await verifyArtifactDirectory(output)).artifacts.length, 2);
+  assert.equal(fake.chunkRequests().length, 0, "nothing is downloaded when ranges are ignored");
+  for (const platform of ["windows-x64", "linux-x64"]) {
+    assert.ok(progress.includes(`Downloading installermarker-pack-${platform} with the GitHub CLI instead: The artifact storage did not honor the range request.`));
+  }
 }));
 
 test("a download that exceeds the download timeout explains how to raise it and is not retried", async () => withScratch(async (directory) => {

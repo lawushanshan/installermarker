@@ -10,7 +10,9 @@ import { hashFile } from "./file-hash.js";
 import { parseGitHubUrl } from "./github.js";
 import { ghApi, ghJson, ghText, isTransientNetworkError } from "./gh.js";
 import { materializeRecipe } from "./materialize.js";
+import { ArtifactDigestMismatchError, DEFAULT_DOWNLOAD_CONNECTIONS, downloadBuildArtifact, runCurl, UnsupportedDownloadError } from "./pack-download.js";
 import { createPackWorkflow, formatPackWorkflow, packArtifactName, packJobName, PACK_BRANCH_PREFIX } from "./pack-workflow.js";
+import { withRetry } from "./retry.js";
 import { createRecipe } from "./recipe.js";
 import { verifyArtifactDirectory } from "./verify.js";
 
@@ -20,21 +22,7 @@ const BUILD_STRATEGIES = new Set(["electron", "tauri", "go-native", "rust-native
 const NODE_PROJECTS = new Set(["electron", "tauri", "node"]);
 const FORK_REFERENCE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const EXPRESSION = /\$\{\{/;
-const RETRY_ATTEMPTS = 4;
-const RETRY_PAUSE_MS = 2000;
 const MAX_POLL_FAILURES = 5;
-
-// 只读或幂等的网络操作遇到瞬时错误时重试：构建在远端照常进行，本地一次轮询失败不该让整个流程作废
-async function withRetry(task, { sleep, attempts = RETRY_ATTEMPTS }) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await task();
-    } catch (error) {
-      if (attempt >= attempts - 1 || !isTransientNetworkError(error)) throw error;
-      await sleep(RETRY_PAUSE_MS * (attempt + 1));
-    }
-  }
-}
 
 async function pathExists(path) {
   try {
@@ -299,7 +287,12 @@ async function download(args, label, { run, downloadTimeoutMs }) {
   }
 }
 
-async function collectBuilds({ fork, runId, targets, destination, run, sleep, progress, downloadTimeoutMs }) {
+// 分块下载和 gh 的下载走同一套重试：瞬时网络错误（包括 curl 报告的那些）清空目录后再来
+function isTransientDownloadError(error) {
+  return error.transient === true || isTransientNetworkError(error);
+}
+
+async function collectBuilds({ fork, runId, targets, destination, run, curl, token, connections, sleep, progress, warnings, downloadTimeoutMs }) {
   const runUrl = `https://github.com/${fork}/actions/runs/${runId}`;
   const { jobs } = await withRetry(() => ghJson(["run", "view", String(runId), "--repo", fork, "--json", "jobs"], { run }), { sleep });
   const failed = targets.filter((target) => jobs.find((job) => job.name === packJobName(target.platform))?.conclusion !== "success");
@@ -315,11 +308,29 @@ async function collectBuilds({ fork, runId, targets, destination, run, sleep, pr
   progress(`Downloading build artifacts for ${targets.map((target) => target.platform).join(", ")}`);
   for (const target of targets) {
     const directory = join(destination, target.platform);
-    // gh 不会覆盖已有文件，所以每次重试都从空目录开始
+    const name = packArtifactName(target.platform);
+    // 每次重试都从空目录开始：gh 不会覆盖已有文件
     await withRetry(async () => {
       await rm(directory, { recursive: true, force: true });
-      await download(["run", "download", String(runId), "--repo", fork, "--name", packArtifactName(target.platform), "--dir", directory], packArtifactName(target.platform), { run, downloadTimeoutMs });
-    }, { sleep });
+      if (token) {
+        // 优先并行分块下载（单个连接被限速很严），内容与 GitHub 的摘要比对后才解压；
+        // 这台机器用不了这个方式时退回 gh 的单连接下载
+        try {
+          await downloadBuildArtifact({ repository: fork, runId, name, directory, token, connections, run, curl, sleep, timeoutMs: downloadTimeoutMs });
+          return;
+        } catch (error) {
+          if (error instanceof ArtifactDigestMismatchError) {
+            warnings.push(`The parallel download of ${name} did not match the SHA-256 digest GitHub publishes for it. It was downloaded again with the GitHub CLI.`);
+          } else if (error instanceof UnsupportedDownloadError) {
+            progress(`Downloading ${name} with the GitHub CLI instead: ${error.message}`);
+          } else {
+            throw error;
+          }
+          await rm(directory, { recursive: true, force: true });
+        }
+      }
+      await download(["run", "download", String(runId), "--repo", fork, "--name", name, "--dir", directory], name, { run, downloadTimeoutMs });
+    }, { sleep, isTransient: isTransientDownloadError });
   }
 }
 
@@ -371,7 +382,7 @@ async function downloadWithGh({ repository, tag, asset, platform, directory, run
 }
 
 async function runRemoteBuild(context) {
-  const { report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings, progress, downloadTimeoutMs } = context;
+  const { report, plan, buildTargets, fork, keepBranch, scratch, run, curl, token, connections, sleep, clock, warnings, progress, downloadTimeoutMs } = context;
   const forkName = await resolveFork(report.source.url, fork, run, sleep);
   await ensureForkReady(forkName, run, sleep);
   progress(`Building in fork ${forkName}`);
@@ -380,7 +391,7 @@ async function runRemoteBuild(context) {
   try {
     const head = await pushWorkflow({ fork: forkName, baseTree: report.source.treeSha, parent: report.source.commitSha, workflow: plan.build.workflow, branch, run });
     const runId = await waitForRun({ ...context, fork: forkName, branch, head });
-    await collectBuilds({ fork: forkName, runId, targets: buildTargets, destination: scratch, run, sleep, progress, downloadTimeoutMs });
+    await collectBuilds({ fork: forkName, runId, targets: buildTargets, destination: scratch, run, curl, token, connections, sleep, progress, warnings, downloadTimeoutMs });
   } finally {
     if (!keepBranch) {
       try {
@@ -397,6 +408,8 @@ export async function packRepository(url, {
   token,
   timeoutMs,
   downloadTimeoutMs,
+  connections = DEFAULT_DOWNLOAD_CONNECTIONS,
+  curl = runCurl,
   source = "auto",
   command,
   artifactDirectories,
@@ -413,7 +426,10 @@ export async function packRepository(url, {
   pollMs = 15_000,
   startupGraceMs = 120_000
 } = {}) {
-  const report = await analyzeRepository(url, { fetch, token: token ?? await ghLoginToken(run), timeoutMs });
+  if (!Number.isInteger(connections) || connections < 1 || connections > 32) throw new Error("connections must be an integer between 1 and 32.");
+  // 没有 --token 时复用 GitHub CLI 的登录：分析请求与解析产物的下载地址都用它，令牌只留在进程内存里
+  const login = token ?? await ghLoginToken(run);
+  const report = await analyzeRepository(url, { fetch, token: login, timeoutMs });
   const plan = createPackPlan(report, { source, command, artifactDirectories, targets });
   const buildTargets = plan.targets.filter((target) => target.origin === "build");
   const releaseTargets = plan.targets.filter((target) => target.origin === "release");
@@ -445,7 +461,7 @@ export async function packRepository(url, {
   try {
     // 源码构建在 GitHub Actions 上异步进行，等待期间同时下载可复用的上游安装包
     const buildTask = buildTargets.length
-      ? runRemoteBuild({ report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings, progress, downloadTimeoutMs, timeoutMinutes, startupGraceMs, pollMs })
+      ? runRemoteBuild({ report, plan, buildTargets, fork, keepBranch, scratch, run, curl, token: login, connections, sleep, clock, warnings, progress, downloadTimeoutMs, timeoutMinutes, startupGraceMs, pollMs })
       : null;
     buildTask?.catch(() => {});
     const useGh = releaseTargets.length > 0 && await ghInstalled(run);

@@ -84,6 +84,8 @@ Linux 构建使用 `ubuntu-24.04` runner，而不是 `ubuntu-latest`。rpm 4.20 
 
 `pack` 在构建前对仓库的分析，在没有传入 `--token` 时使用 GitHub CLI 的登录，共享每小时 5000 次的认证额度，而不是匿名访问每小时每 IP 60 次的额度。令牌只留在进程内存里，不会写到任何地方。
 
+**构建产物是并行下载的。** GitHub 的产物存储对每个连接限速在每秒几十 KB，单个连接下载一个常见的 60–200 MB 产物要花很长时间。所以 `pack` 用最多 8 个连接（`INSTALLERMARKER_DOWNLOAD_CONNECTIONS`）按字节区间分块下载每个产物，拼接后把结果的 SHA-256 与 GitHub 为该产物公布的 digest 比对，通过后才用 `unzip`、`tar` 或 Python 的 `zipfile` 解压。这需要 `curl`，它会读取 `HTTPS_PROXY`。GitHub 的登录只发给 `api.github.com`，用来换取带签名的存储地址；登录和这个地址都不会出现在输出或进程参数里。GitHub 签发的存储地址大约十分钟后就会过期；下载途中存储开始拒绝这个地址时，`pack` 会换一个新地址继续。这台机器完全走不了这条路时（没有 `curl`、GitHub 没有为该产物公布 digest、存储不支持区间请求、没有解压工具），`pack` 会在 stderr 上说明原因，改用 GitHub CLI 下载。并行下载的结果与 digest 不一致时，会改用 GitHub CLI 重新下载并记为警告。
+
 安装包先从项目在 `package.json` 里配置的输出目录（`build.directories.output`）收集，再找 `dist` 和 `out`。解包后的应用目录（`*-unpacked`）会被跳过，里面的 `.exe` 是程序本体而不是安装包。
 
 **macOS 构建是 universal 的。** GitHub 的 macOS runner 是 arm64 机器，照默认配置构建只会得到 arm64-only 的安装包，却被归在 `macos-universal` 名下。所以只要能确定打包器，InstallerMarker 就显式要求 universal 构建：Electron Builder 加 `--universal`，Electron Forge 加 `--arch universal`，Tauri 加 `--target universal-apple-darwin` 并安装两个 Rust target。使用自定义 `--command` 时无法判断构建内容，收集脚本改为核对文件名：macOS 产物声明了单一架构（如 `app-1.0.0-arm64.dmg`）时构建失败，x64 目标会跳过声明了其他架构的产物（如 `win-ia32.exe`）。这只是文件名检查，不会检视二进制本身。
