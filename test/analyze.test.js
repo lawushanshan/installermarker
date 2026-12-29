@@ -84,3 +84,38 @@ test("does not read nested manifests when the root already declares a desktop ap
   assert.equal(report.analysis.project.directory, undefined);
   assert.equal(requests.some((url) => url.includes("/contents/apps/client/")), false);
 });
+
+test("looks inside a repository whose root only describes a backend or a container", async () => {
+  const commitSha = "a".repeat(40);
+  const treeSha = "b".repeat(40);
+  const encode = (value) => Buffer.from(typeof value === "string" ? value : JSON.stringify(value)).toString("base64");
+  const contents = {
+    "Dockerfile": "FROM node:22\n",
+    "go.mod": "module example.com/sample\n",
+    // Yarn 2+ 的配置文件：存在即说明项目不用 runner 预装的 Yarn 1
+    ".yarnrc.yml": "nodeLinker: node-modules\n",
+    "apps/desktop/package.json": { devDependencies: { "@tauri-apps/cli": "^2.0.0" }, packageManager: "yarn@4.17.0" },
+    "apps/desktop/src-tauri/tauri.conf.json": "{}"
+  };
+  // 锁文件不需要读内容，仓库树里有它的路径就够了
+  const tree = [...Object.keys(contents), "apps/desktop/yarn.lock", "node_modules/dep/package.json"];
+  const requests = [];
+  const report = await analyzeRepository("https://github.com/acme/sample", { fetch: async (url) => {
+    requests.push(url);
+    if (url.endsWith("/repos/acme/sample")) return jsonResponse({ name: "sample", default_branch: "main", license: { spdx_id: "MIT" } });
+    if (url.endsWith("/commits/main")) return jsonResponse({ sha: commitSha, commit: { tree: { sha: treeSha } } });
+    if (url.includes(`/git/trees/${treeSha}`)) return jsonResponse({ truncated: false, tree: tree.map((path) => ({ path, type: "blob" })) });
+    const path = url.match(/\/contents\/([^?]+)\?ref=/)?.[1];
+    if (path && Object.hasOwn(contents, path)) return jsonResponse({ encoding: "base64", size: 10, content: encode(contents[path]) });
+    if (url.endsWith("/releases/latest")) return new Response("", { status: 404 });
+    throw new Error(`Unexpected request: ${url}`);
+  } });
+  assert.equal(report.analysis.project.kind, "tauri");
+  assert.equal(report.analysis.project.directory, "apps/desktop");
+  assert.deepEqual(report.analysis.project.packageManager, { name: "yarn", version: "4.17.0" });
+  // 仓库根目录没有 package.json：依赖在子包里安装，锁文件也只认子包里的
+  assert.equal(report.analysis.project.installDirectory, "apps/desktop");
+  assert.deepEqual(report.analysis.project.installFiles, ["apps/desktop/yarn.lock"]);
+  assert.deepEqual([...report.analysis.inspectedFiles].sort(), Object.keys(contents).sort());
+  assert.equal(requests.some((url) => url.includes("/contents/node_modules/")), false);
+});

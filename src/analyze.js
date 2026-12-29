@@ -1,11 +1,13 @@
 import { createGitHubClient, decodeContent, parseGitHubUrl } from "./github.js";
-import { classifyTargets, detectProject, rankNestedDesktopManifests } from "./detect.js";
+import { classifyTargets, detectProject, isDesktopProject, rankNestedDesktopManifests } from "./detect.js";
 import { assessDependencyRisks, extractDependencyInventory } from "./dependencies.js";
 
 const INTERESTING_FILES = new Set([
   "package.json", "go.mod", "Cargo.toml", "pyproject.toml", "requirements.txt", "setup.py",
   "pom.xml", "build.gradle", "build.gradle.kts", "Dockerfile", "compose.yaml", "docker-compose.yml",
-  "src-tauri/tauri.conf.json", "src-tauri/tauri.conf.json5"
+  "src-tauri/tauri.conf.json", "src-tauri/tauri.conf.json5",
+  // Yarn 2+ 的配置文件，存在即说明项目用的不是 runner 预装的 Yarn Classic
+  ".yarnrc.yml"
 ]);
 
 export async function analyzeRepository(url, { fetch, token, timeoutMs } = {}) {
@@ -28,10 +30,10 @@ export async function analyzeRepository(url, { fetch, token, timeoutMs } = {}) {
   }));
   const files = await readFiles(blobPaths.filter((path) => INTERESTING_FILES.has(path)));
   // 根目录看不出桌面应用时才读取 monorepo 子包里的清单，避免每个仓库都多付 API 请求
-  if (["node", "unknown"].includes(detectProject(files).kind)) {
+  if (!isDesktopProject(detectProject(files))) {
     files.push(...await readFiles(rankNestedDesktopManifests(blobPaths).slice(0, 6)));
   }
-  const project = detectProject(files);
+  const project = detectProject(files, { repositoryPaths: blobPaths });
   const dependencies = extractDependencyInventory(files, { paths: blobPaths });
   const dependencyRisks = assessDependencyRisks(dependencies);
   const assets = (release?.assets ?? []).map((asset) => ({

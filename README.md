@@ -29,7 +29,7 @@ Requires Node.js 20 or later.
 Install the current GitHub Release package:
 
 ```bash
-npm install --global https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz
+npm install --global https://github.com/lawushanshan/installermarker/releases/download/v0.3.1/installermarker-0.3.1.tgz
 ```
 
 Check the installed CLI version with `installermarker --version`. Once npm publishing is enabled, the same commands can also be run with `npx installermarker`.
@@ -37,12 +37,12 @@ Check the installed CLI version with `installermarker --version`. Once npm publi
 To verify the downloaded release before installing it locally:
 
 ```bash
-curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz
-curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.0/installermarker-0.3.0.tgz.sha256
-sha256sum -c installermarker-0.3.0.tgz.sha256 # Linux
-shasum -a 256 -c installermarker-0.3.0.tgz.sha256 # macOS
-gh attestation verify ./installermarker-0.3.0.tgz --repo lawushanshan/installermarker
-npm install --global ./installermarker-0.3.0.tgz
+curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.1/installermarker-0.3.1.tgz
+curl -LO https://github.com/lawushanshan/installermarker/releases/download/v0.3.1/installermarker-0.3.1.tgz.sha256
+sha256sum -c installermarker-0.3.1.tgz.sha256 # Linux
+shasum -a 256 -c installermarker-0.3.1.tgz.sha256 # macOS
+gh attestation verify ./installermarker-0.3.1.tgz --repo lawushanshan/installermarker
+npm install --global ./installermarker-0.3.1.tgz
 ```
 
 ```bash
@@ -91,7 +91,7 @@ Slow networks can also raise the installer download timeout for `materialize` (d
 
 `installermarker pack <github-url>` produces a verified bundle in `dist/<repository>`: platforms whose latest GitHub Release already ships a digest-pinned installer are downloaded and verified, and the remaining platforms are built from source on GitHub-hosted runners in your fork. `installermarker publish <bundle> --repo <owner/repo> --release-tag <tag> --yes` uploads the bundle to a draft GitHub Release and checks every uploaded asset against its SHA-256; add `--public` to publish it.
 
-Building a platform requires the GitHub CLI (`gh auth login`). On Node.js 22 and earlier the built-in downloader cannot use a proxy; `pack` downloads through `gh`, which honors `HTTPS_PROXY`. Start with `installermarker pack <url> --dry-run` to see the plan, and see [pack and distribute](docs/pack.md).
+Building a platform requires the GitHub CLI (`gh auth login`). On Node.js 22 and earlier the built-in downloader cannot use a proxy; `pack` downloads upstream installers through `gh` and build artifacts in parallel ranges with `curl`, both of which honor `HTTPS_PROXY`, and checks each artifact against the SHA-256 digest GitHub publishes for it. Start with `installermarker pack <url> --dry-run` to see the plan, and see [pack and distribute](docs/pack.md).
 
 ## Examples
 

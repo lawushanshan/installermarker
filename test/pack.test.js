@@ -4,9 +4,12 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runProcess } from "../src/build.js";
 import { hashFile } from "../src/file-hash.js";
 import { createPackPlan, formatPackPlan, packRepository } from "../src/pack.js";
 import { verifyArtifactDirectory } from "../src/verify.js";
+import { fakeCurl } from "../test-support/curl.js";
+import { extractorAvailable, makeZip } from "../test-support/zip.js";
 
 const COMMIT = "a".repeat(40);
 const TREE = "b".repeat(40);
@@ -49,8 +52,8 @@ test("pack plans reuse digest-pinned upstream installers and build the remaining
   assert.equal(plan.application.version, "1.2.3");
   assert.equal(plan.build.command, "npm ci && cd apps/client && npm run dist");
   assert.equal(plan.build.strategy, "electron");
-  assert.equal(plan.build.nodeCache, "npm");
   assert.equal(plan.build.needsNode, true);
+  assert.deepEqual(plan.build.packageManager, { tool: "npm", version: null, berry: false });
   assert.equal(plan.build.tauri, false);
   assert.equal(plan.build.directory, "apps/client");
   assert.deepEqual(plan.source, { repository: "https://github.com/acme/widget", commit: COMMIT, license: "MIT" });
@@ -76,7 +79,7 @@ test("projects without a derivable packaging command require --command", () => {
   const plan = createPackPlan(base, { command: "goreleaser release --snapshot --clean", artifactDirectories: ["dist"] });
   assert.equal(plan.build.strategy, "go-native");
   assert.equal(plan.build.needsNode, false);
-  assert.equal(plan.build.nodeCache, null);
+  assert.equal(plan.build.packageManager, undefined, "nothing to set up when the build does not need Node");
   assert.equal(plan.application.version, COMMIT.slice(0, 7));
 });
 
@@ -98,8 +101,92 @@ test("electron-builder projects without a packaging script fall back to an expli
     }
   });
   const plan = createPackPlan(base);
-  assert.equal(plan.build.command, "npm ci && npx electron-builder --publish never");
-  assert.equal(plan.build.nodeCache, "pnpm");
+  // pnpm 会把脚本名后的 -- 原样传给脚本，所以追加的参数直接用空格分隔
+  assert.equal(plan.build.command, "pnpm install --frozen-lockfile && npx electron-builder --publish never");
+  assert.equal(plan.build.macCommand, "pnpm install --frozen-lockfile && npx electron-builder --publish never --universal");
+  assert.deepEqual(plan.build.packageManager, { tool: "pnpm", version: null, berry: false });
+});
+
+test("build commands follow the project's package manager and the way it passes arguments to scripts", () => {
+  const spec = (project, analysis = {}, options = {}) => createPackPlan(report({
+    analysis: { ...report().analysis, ...analysis, project: { directory: "", artifactDirectories: ["dist", "out"], ...project } }
+  }), { source: "build", targets: ["macos-universal"], ...options }).build;
+  const locks = (path, kind) => ({ lockfiles: [{ path, kind }] });
+  const pnpm = locks("pnpm-lock.yaml", "pnpm-lock");
+  const yarn = locks("yarn.lock", "yarn-lock");
+  // 项目脚本以打包器结尾：追加 --publish never，macOS 再追加 --universal
+  const script = { kind: "electron", strategy: "electron", suggestedPackager: "electron-builder", suggestedBuildCommand: "npm ci && npm run dist", directPackagerScript: true };
+
+  // 声明了版本：corepack 负责安装这个版本，装依赖用冻结锁文件
+  let build = spec({ ...script, packageManager: { name: "pnpm", version: "10.33.4" } }, { dependencies: pnpm });
+  assert.equal(build.command, "pnpm install --frozen-lockfile && pnpm run dist --publish never");
+  assert.equal(build.macCommand, "pnpm install --frozen-lockfile && pnpm run dist --publish never --universal");
+  assert.deepEqual(build.packageManager, { tool: "pnpm", version: "10.33.4", berry: false });
+  // Yarn 1 与 npm 一样会吞掉第一个 --，分隔符照旧
+  build = spec(script, { dependencies: yarn });
+  assert.equal(build.command, "yarn install --frozen-lockfile && yarn dist -- --publish never");
+  assert.equal(build.macCommand, "yarn install --frozen-lockfile && yarn dist -- --publish never --universal");
+  assert.deepEqual(build.packageManager, { tool: "yarn", version: null, berry: false });
+  // Yarn 2+：版本以 packageManager 为准，没声明时看 .yarnrc.yml
+  build = spec({ ...script, packageManager: { name: "yarn", version: "4.17.0" } }, { dependencies: yarn });
+  assert.equal(build.command, "yarn install --frozen-lockfile && yarn dist --publish never");
+  assert.equal(build.macCommand, "yarn install --frozen-lockfile && yarn dist --publish never --universal");
+  build = spec(script, { dependencies: yarn, inspectedFiles: ["package.json", ".yarnrc.yml"] });
+  assert.deepEqual(build.packageManager, { tool: "yarn", version: null, berry: true });
+  // bun 与没有锁文件的项目
+  build = spec(script, { dependencies: locks("bun.lock", "bun-lock") });
+  assert.equal(build.command, "bun install --frozen-lockfile && bun run dist --publish never");
+  assert.deepEqual(build.packageManager, { tool: "bun", version: null, berry: false });
+  build = spec(script, { dependencies: { lockfiles: [] } });
+  assert.equal(build.command, "npm install && npm run dist -- --publish never");
+
+  // 仓库根目录没有 package.json 的项目（SiYuan 这类后端仓库带一个独立前端应用）：在子包里安装，
+  // 决定包管理器的锁文件和 .yarnrc.yml 也取子包里的（检测时记在 installFiles）
+  const standalone = (installFiles) => ({ ...script, directory: "app", installDirectory: "app", installFiles, suggestedBuildCommand: "cd app && npm ci && npm run dist", packageManager: { name: "pnpm", version: "12.6.0" } });
+  build = spec(standalone(["app/pnpm-lock.yaml"]), { dependencies: { lockfiles: [{ path: "pnpm-lock.yaml", kind: "pnpm-lock" }] } });
+  assert.equal(build.command, "cd app && pnpm install --frozen-lockfile && pnpm run dist --publish never");
+  assert.deepEqual(build.packageManager, { tool: "pnpm", version: "12.6.0", berry: false });
+  build = spec(standalone([]), { dependencies: { lockfiles: [{ path: "pnpm-lock.yaml", kind: "pnpm-lock" }] } });
+  assert.equal(build.command, "cd app && pnpm install && pnpm run dist --publish never", "a lockfile elsewhere in the repository does not freeze this install");
+  build = spec({ ...standalone(["app/yarn.lock", "app/.yarnrc.yml"]), packageManager: undefined }, {});
+  assert.equal(build.command, "cd app && yarn install --frozen-lockfile && yarn dist --publish never");
+  assert.deepEqual(build.packageManager, { tool: "yarn", version: null, berry: true });
+
+  // 没有打包脚本时由 InstallerMarker 调用打包器：Yarn 2+ 的 PnP 模式没有 node_modules/.bin，npx 找不到它
+  const noScript = { ...script, suggestedBuildCommand: null, directPackagerScript: false };
+  build = spec(noScript, { dependencies: pnpm });
+  assert.equal(build.command, "pnpm install --frozen-lockfile && npx electron-builder --publish never");
+  build = spec({ ...noScript, packageManager: { name: "yarn", version: "4.17.0" } }, { dependencies: yarn });
+  assert.equal(build.command, "yarn install --frozen-lockfile && yarn exec electron-builder --publish never");
+  assert.equal(build.macCommand, "yarn install --frozen-lockfile && yarn exec electron-builder --publish never --universal");
+  // Yarn 1 是 runner 自带的，node_modules 也在，npx 可用；Yarn 2+ 才换成 yarn exec
+  build = spec({ ...noScript, suggestedPackager: "electron-forge" }, { dependencies: yarn });
+  assert.equal(build.command, "yarn install --frozen-lockfile && npx electron-forge make");
+  build = spec({ ...noScript, suggestedPackager: "electron-forge", packageManager: { name: "yarn", version: "4.17.0" } }, { dependencies: yarn });
+  assert.equal(build.command, "yarn install --frozen-lockfile && yarn exec electron-forge make");
+  assert.equal(build.macCommand, "yarn install --frozen-lockfile && yarn exec electron-forge make --arch universal");
+  // 嵌套的子包：workflow 不再设置工作目录，命令自己先在 workspace 根目录安装、再进入子包调用打包器
+  build = spec({ ...noScript, directory: "apps/client" }, { dependencies: pnpm });
+  assert.equal(build.command, "pnpm install --frozen-lockfile && cd apps/client && npx electron-builder --publish never");
+  assert.equal(build.macCommand, "pnpm install --frozen-lockfile && cd apps/client && npx electron-builder --publish never --universal");
+  // 仓库根目录没有 package.json：在子包里安装后原地打包，不再重复 cd
+  build = spec({ ...noScript, directory: "app", installDirectory: "app", installFiles: ["app/yarn.lock"] }, {});
+  assert.equal(build.command, "cd app && yarn install --frozen-lockfile && npx electron-builder --publish never");
+
+  // Tauri：tauri 的 build 子命令和 --target 之间不能再有 --，否则 --target 被当成位置参数
+  build = spec({ kind: "tauri", strategy: "tauri", suggestedPackager: "tauri-cli", suggestedBuildCommand: "npm ci && npm run tauri -- build", packageManager: { name: "pnpm", version: "9.15.0" } }, { dependencies: pnpm });
+  assert.equal(build.command, "pnpm install --frozen-lockfile && pnpm run tauri build");
+  assert.equal(build.macCommand, "pnpm install --frozen-lockfile && pnpm run tauri build --target universal-apple-darwin");
+  build = spec({ kind: "tauri", strategy: "tauri", suggestedPackager: "tauri-cli", suggestedBuildCommand: "npm ci && npm run tauri -- build" }, { dependencies: yarn });
+  assert.equal(build.command, "yarn install --frozen-lockfile && yarn tauri -- build");
+  // 用户给出的命令原样执行，但包管理器仍然照项目的准备
+  build = spec({ kind: "unknown", strategy: "manual" }, { dependencies: pnpm }, { command: "pnpm exec vite build" });
+  assert.equal(build.command, "pnpm exec vite build");
+  assert.deepEqual(build.packageManager, { tool: "pnpm", version: null, berry: false });
+  // 计划里说明将要用哪个包管理器，方便评审
+  assert.match(formatPackPlan(createPackPlan(report({
+    analysis: { ...report().analysis, project: { ...report().analysis.project, packageManager: { name: "pnpm", version: "10.33.4" } }, dependencies: pnpm }
+  }), { source: "build" })), /Build strategy: electron; package manager: pnpm 10\.33\.4; artifact directories: /);
 });
 
 test("the macOS target gets a universal build command whenever the packager is known", () => {
@@ -139,15 +226,16 @@ test("the macOS target gets a universal build command whenever the packager is k
 test("Tauri macOS builds target both architectures and collect from the target-specific bundle directory", () => {
   const base = report({ analysis: { project: { kind: "tauri", strategy: "tauri", directory: "apps/desktop", artifactDirectories: ["apps/desktop/src-tauri/target/release/bundle"], suggestedPackager: "tauri-cli", suggestedBuildCommand: "npm ci && cd apps/desktop && npm run tauri -- build" }, dependencies: { lockfiles: [] }, latestRelease: null } });
   const { build } = createPackPlan(base, { targets: ["macos-universal", "linux-x64"] });
-  assert.equal(build.command, "npm ci && cd apps/desktop && npm run tauri -- build");
-  assert.equal(build.macCommand, "npm ci && cd apps/desktop && npm run tauri -- build --target universal-apple-darwin");
+  // 没有锁文件时无法冻结依赖
+  assert.equal(build.command, "npm install && cd apps/desktop && npm run tauri -- build");
+  assert.equal(build.macCommand, "npm install && cd apps/desktop && npm run tauri -- build --target universal-apple-darwin");
   assert.deepEqual(build.macArtifactDirectories, ["apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle", "apps/desktop/src-tauri/target/release/bundle"]);
   assert.deepEqual(build.artifactDirectories, ["apps/desktop/src-tauri/target/release/bundle"]);
   assert.equal(build.tauri, true);
 });
 
 // 假的 GitHub API：根 package.json 声明 electron，最新 Release 只有一个带 digest 的 macOS 安装包
-function fakeGitHub(payload) {
+function fakeGitHub(payload, { lockfile = "package-lock.json", packageManager } = {}) {
   const dmgUrl = "https://github.com/acme/widget/releases/download/v1.2.3/widget.dmg";
   const requests = [];
   const authorizations = [];
@@ -156,8 +244,8 @@ function fakeGitHub(payload) {
     authorizations.push(init.headers?.Authorization ?? null);
     if (url.endsWith("/repos/acme/widget")) return jsonResponse({ name: "widget", default_branch: "main", license: { spdx_id: "MIT" } });
     if (url.endsWith("/commits/main")) return jsonResponse({ sha: COMMIT, commit: { tree: { sha: TREE } } });
-    if (url.includes(`/git/trees/${TREE}`)) return jsonResponse({ truncated: false, tree: [{ path: "package.json", type: "blob" }, { path: "package-lock.json", type: "blob" }] });
-    if (url.includes("/contents/package.json?ref=")) return jsonResponse({ encoding: "base64", size: 10, content: encode({ devDependencies: { electron: "^30.0.0", "electron-builder": "^24.0.0" }, scripts: { dist: "electron-builder build" } }) });
+    if (url.includes(`/git/trees/${TREE}`)) return jsonResponse({ truncated: false, tree: [{ path: "package.json", type: "blob" }, { path: lockfile, type: "blob" }] });
+    if (url.includes("/contents/package.json?ref=")) return jsonResponse({ encoding: "base64", size: 10, content: encode({ devDependencies: { electron: "^30.0.0", "electron-builder": "^24.0.0" }, scripts: { dist: "electron-builder build" }, ...(packageManager ? { packageManager } : {}) }) });
     if (url.endsWith("/releases/latest")) return jsonResponse({
       assets: [{ name: "widget.dmg", browser_download_url: dmgUrl, size: payload.length, digest: `sha256:${sha256(payload)}` }],
       tag_name: "v1.2.3",
@@ -175,13 +263,11 @@ function fakeGitHub(payload) {
 
 const BUILT_NAMES = { "windows-x64": "widget-setup.exe", "linux-x64": "widget.AppImage" };
 
-async function writeBuiltPlatform(directory, platform, { exclusive = false } = {}) {
+// runner 上的收集脚本留下的文件：一个安装包和它的清单
+function builtPlatformFiles(platform) {
   const name = BUILT_NAMES[platform];
   const payload = Buffer.from(`built ${platform}`);
-  const flag = exclusive ? "wx" : "w";
-  await mkdir(directory, { recursive: true });
-  await writeFile(join(directory, name), payload, { flag });
-  await writeFile(join(directory, "build-artifacts.json"), `${JSON.stringify({
+  const manifest = `${JSON.stringify({
     schemaVersion: 1,
     source: { repository: "https://github.com/acme/widget", commit: COMMIT, license: "MIT" },
     build: { strategy: "electron", command: "npm ci && npm run dist", platform },
@@ -192,13 +278,21 @@ async function writeBuiltPlatform(directory, platform, { exclusive = false } = {
       runner: { nodeVersion: "v22.0.0", platform: "linux", arch: "x64" }
     },
     artifacts: [{ platform, name, size: payload.length, sha256: sha256(payload), sourcePath: `dist/${name}` }]
-  }, null, 2)}\n`);
+  }, null, 2)}\n`;
+  return [[name, payload], ["build-artifacts.json", Buffer.from(manifest)]];
+}
+
+async function writeBuiltPlatform(directory, platform, { exclusive = false } = {}) {
+  await mkdir(directory, { recursive: true });
+  for (const [name, payload] of builtPlatformFiles(platform)) {
+    await writeFile(join(directory, name), payload, { flag: exclusive ? "wx" : "w" });
+  }
 }
 
 // 假的 gh：记录每次调用，按 Git Data API 的顺序返回固定的对象 SHA。
 // networkFailures 让指定操作先失败几次：真实 gh 把网络原因写在 stderr 最后一行（不带 gh: 前缀），
 // 且不会覆盖已存在的文件，所以中断的下载必须清理后才能重试
-function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = true, dmg = Buffer.from("upstream dmg"), networkFailures = {} } = {}) {
+function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = true, dmg = Buffer.from("upstream dmg"), networkFailures = {}, artifacts } = {}) {
   const calls = [];
   const bodies = {};
   const timeouts = {};
@@ -230,7 +324,8 @@ function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = tr
     const [kind, sub] = args;
     if (kind === "api") {
       const method = args[2];
-      const path = args[3];
+      // 不带 --method 的 GET 只有路径一个参数
+      const path = args[3] ?? sub;
       const input = args.includes("--input") ? args[args.indexOf("--input") + 1] : undefined;
       const body = input ? JSON.parse(await readFile(input, "utf8")) : undefined;
       if (method === "POST" && path === "repos/acme/widget/forks") {
@@ -240,6 +335,12 @@ function fakeGh({ jobs, runStates = ["in_progress", "completed"], available = tr
       if (path === "repos/alice/widget") {
         await drop("forkLookup", `Get "https://api.github.com/repos/alice/widget": ${TIMEOUT}`);
         return { stdout: "{}", stderr: "" };
+      }
+      // 构建产物的清单。默认不带摘要：这样的产物没法并行下载，pack 应当退回 gh run download
+      if (path === "repos/alice/widget/actions/runs/4242/artifacts") {
+        await drop("artifactList", `Get "https://api.github.com/repos/alice/widget/actions/runs/4242/artifacts": ${TIMEOUT}`);
+        const listed = artifacts ?? Object.keys(BUILT_NAMES).map((platform, id) => ({ id, name: `installermarker-pack-${platform}` }));
+        return { stdout: JSON.stringify({ artifacts: listed }), stderr: "" };
       }
       if (path.endsWith("/actions/permissions")) return { stdout: "", stderr: "" };
       if (path.endsWith("/git/blobs")) { bodies.blob = body; return { stdout: JSON.stringify({ sha: "f".repeat(40) }), stderr: "" }; }
@@ -299,16 +400,23 @@ async function withScratch(run) {
   }
 }
 
-function harness({ payload = Buffer.from("upstream dmg"), jobs = SUCCESSFUL_JOBS, runStates, available, downloaded, networkFailures } = {}) {
-  const github = fakeGitHub(payload);
-  const gh = fakeGh({ jobs, runStates, available, dmg: downloaded ?? payload, networkFailures });
+// 没有摘要时 pack 不该尝试并行下载
+async function unexpectedCurl() {
+  throw new Error("curl must not be used while GitHub publishes no digest");
+}
+
+function harness({ payload = Buffer.from("upstream dmg"), jobs = SUCCESSFUL_JOBS, runStates, available, downloaded, networkFailures, lockfile, packageManager, artifacts, curl = unexpectedCurl } = {}) {
+  const github = fakeGitHub(payload, { lockfile, packageManager });
+  const gh = fakeGh({ jobs, runStates, available, dmg: downloaded ?? payload, networkFailures, artifacts });
   let now = 1_700_000_000_000;
   return {
     github,
     gh,
     options: {
       fetch: github.fetch,
-      run: gh.run,
+      // gh 之外的那些调用是解压工具，交给真实的进程执行
+      run: (command, args, init) => (command === "gh" ? gh.run(command, args, init) : runProcess(command, args, init)),
+      curl,
       clock: () => now,
       sleep: async (ms) => { now += ms; },
       pollMs: 15_000,
@@ -327,12 +435,15 @@ test("pack builds missing platforms in a fork, reuses upstream installers, and w
   assert.deepEqual(result.bundle.platforms.map((platform) => `${platform.platform}:${platform.origin}`), ["windows-x64:build", "macos-universal:release", "linux-x64:build"]);
   assert.equal((await verifyArtifactDirectory(output)).artifacts.length, 3);
   assert.deepEqual(result.warnings, []);
-  // 等待期间向用户报告进展：fork、运行页面、下载。远端构建与上游下载并行进行，所以不比较顺序
+  // 等待期间向用户报告进展：fork、运行页面、下载，以及没有摘要的产物为什么改用 GitHub CLI 下载。
+  // 远端构建与上游下载并行进行，所以不比较顺序
   assert.deepEqual([...progress].sort(), [
     "Building in fork alice/widget",
+    "Downloading build artifacts for windows-x64, linux-x64",
+    "Downloading installermarker-pack-linux-x64 with the GitHub CLI instead: GitHub does not publish a SHA-256 digest for this artifact.",
+    "Downloading installermarker-pack-windows-x64 with the GitHub CLI instead: GitHub does not publish a SHA-256 digest for this artifact.",
     "Downloading upstream widget.dmg for macos-universal",
-    "Workflow run started: https://github.com/alice/widget/actions/runs/4242",
-    "Downloading build artifacts for windows-x64, linux-x64"
+    "Workflow run started: https://github.com/alice/widget/actions/runs/4242"
   ].sort());
 
   const lines = (await readFile(join(output, "SHA256SUMS"), "utf8")).trim().split("\n");
@@ -365,6 +476,85 @@ test("pack builds missing platforms in a fork, reuses upstream installers, and w
   // 下载受 INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS 控制，而不是进程的默认超时
   assert.deepEqual(gh.timeouts, { "release download": 60_000, "run download": 60_000 });
   assert.match(formatPackPlan(result.plan), /macos-universal\s+release\s+widget\.dmg/);
+}));
+
+test("the pushed workflow prepares the project's package manager and runs every command from the repository root", async () => withScratch(async (directory) => {
+  const { gh, options } = harness({ lockfile: "pnpm-lock.yaml", packageManager: "pnpm@10.33.4" });
+  await packRepository("https://github.com/acme/widget", { ...options, targets: ["windows-x64", "linux-x64"], outputDir: join(directory, "bundle") });
+  const workflow = Buffer.from(gh.bodies.blob.content, "base64").toString("utf8");
+  // 声明了 pnpm 的版本：交给 corepack，准备步骤先于构建
+  assert.match(workflow, /name: Set up pnpm\n\s+run: corepack enable\n/);
+  assert.ok(workflow.indexOf("- name: Set up pnpm") < workflow.indexOf("- name: Build\n"));
+  assert.match(workflow, /command: pnpm install --frozen-lockfile && pnpm run dist --publish never$/m);
+  // 不再假设 npm，也不给嵌套项目设置工作目录（命令自己 cd，安装依赖必须在仓库根目录）
+  assert.doesNotMatch(workflow, /npm ci|working-directory/);
+  // 临时分支上的依赖缓存不会被再次读取
+  assert.doesNotMatch(workflow, /cache:/);
+}));
+
+// 带摘要的产物清单，以及内存里的产物 zip：假的 curl 按区间从里面切出内容
+function listedArtifacts(adjust = () => ({})) {
+  const platforms = Object.keys(BUILT_NAMES);
+  const zips = new Map(platforms.map((platform, index) => [String(index + 11), makeZip(builtPlatformFiles(platform))]));
+  const artifacts = platforms.map((platform, index) => ({
+    id: index + 11,
+    name: `installermarker-pack-${platform}`,
+    digest: `sha256:${sha256(zips.get(String(index + 11)))}`,
+    size_in_bytes: zips.get(String(index + 11)).length,
+    ...adjust(index)
+  }));
+  const fake = fakeCurl((location) => zips.get(/\/artifacts\/(\d+)\?/.exec(location)[1]));
+  return { artifacts, curl: fake.curl, requests: fake.requests };
+}
+
+test("artifacts with a published digest are downloaded in parallel ranges and never through gh run download", async (t) => {
+  if (!(await extractorAvailable())) return t.skip("none of unzip, tar, python3 is installed");
+  await withScratch(async (directory) => {
+    const output = join(directory, "bundle");
+    const { artifacts, curl, requests } = listedArtifacts();
+    const { gh, options } = harness({ artifacts, curl });
+    const result = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output, targets: ["windows-x64", "linux-x64"] });
+    // 复用了 gh 的登录去解析下载地址
+    assert.equal(gh.calls.filter((args) => args[0] === "auth").length, 1);
+    assert.deepEqual(gh.downloads(), [], "the single-connection GitHub CLI download is not used");
+    assert.equal((await verifyArtifactDirectory(output)).artifacts.length, 2);
+    assert.deepEqual(result.warnings, []);
+    // 每个产物一次取地址、一次探测、一次分块（产物很小，只有一块）；令牌只出现在取地址的请求里
+    assert.equal(requests.length, 6);
+    const authorized = requests.filter((options) => options.some(([key, value]) => key === "header" && value === "Authorization: Bearer ghp_fake_login_token"));
+    assert.equal(authorized.length, 2);
+    assert.ok(authorized.every((options) => options[0][1].startsWith("https://api.github.com/repos/alice/widget/actions/artifacts/")));
+  });
+});
+
+test("a parallel download that disagrees with GitHub's digest is repeated through the GitHub CLI and reported", async (t) => {
+  if (!(await extractorAvailable())) return t.skip("none of unzip, tar, python3 is installed");
+  await withScratch(async (directory) => {
+    const output = join(directory, "bundle");
+    const { artifacts, curl } = listedArtifacts((index) => (index === 0 ? { digest: `sha256:${"0".repeat(64)}` } : {}));
+    const { gh, options } = harness({ artifacts, curl });
+    const result = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output, targets: ["windows-x64", "linux-x64"] });
+    assert.deepEqual(gh.downloads(), ["installermarker-pack-windows-x64"]);
+    assert.deepEqual(result.warnings, ["The parallel download of installermarker-pack-windows-x64 did not match the SHA-256 digest GitHub publishes for it. It was downloaded again with the GitHub CLI."]);
+    assert.equal((await verifyArtifactDirectory(output)).artifacts.length, 2);
+  });
+});
+
+test("when the artifact storage ignores range requests, downloads fall back to the GitHub CLI and say why", async () => withScratch(async (directory) => {
+  const output = join(directory, "bundle");
+  const { artifacts } = listedArtifacts();
+  const fake = fakeCurl(() => Buffer.alloc(16), { honorRange: false });
+  const { curl } = fake;
+  const progress = [];
+  const { gh, options } = harness({ artifacts, curl });
+  const result = await packRepository("https://github.com/acme/widget", { ...options, outputDir: output, targets: ["windows-x64", "linux-x64"], progress: (message) => progress.push(message) });
+  assert.deepEqual(gh.downloads(), ["installermarker-pack-windows-x64", "installermarker-pack-linux-x64"]);
+  assert.deepEqual(result.warnings, []);
+  assert.equal((await verifyArtifactDirectory(output)).artifacts.length, 2);
+  assert.equal(fake.chunkRequests().length, 0, "nothing is downloaded when ranges are ignored");
+  for (const platform of ["windows-x64", "linux-x64"]) {
+    assert.ok(progress.includes(`Downloading installermarker-pack-${platform} with the GitHub CLI instead: The artifact storage did not honor the range request.`));
+  }
 }));
 
 test("a download that exceeds the download timeout explains how to raise it and is not retried", async () => withScratch(async (directory) => {

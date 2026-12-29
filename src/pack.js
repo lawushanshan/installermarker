@@ -5,11 +5,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { analyzeRepository } from "./analyze.js";
 import { runProcess } from "./build.js";
+import { packageManagerCommand } from "./detect.js";
 import { hashFile } from "./file-hash.js";
 import { parseGitHubUrl } from "./github.js";
 import { ghApi, ghJson, ghText, isTransientNetworkError } from "./gh.js";
 import { materializeRecipe } from "./materialize.js";
+import { ArtifactDigestMismatchError, DEFAULT_DOWNLOAD_CONNECTIONS, downloadBuildArtifact, runCurl, UnsupportedDownloadError } from "./pack-download.js";
 import { createPackWorkflow, formatPackWorkflow, packArtifactName, packJobName, PACK_BRANCH_PREFIX } from "./pack-workflow.js";
+import { withRetry } from "./retry.js";
 import { createRecipe } from "./recipe.js";
 import { verifyArtifactDirectory } from "./verify.js";
 
@@ -19,21 +22,7 @@ const BUILD_STRATEGIES = new Set(["electron", "tauri", "go-native", "rust-native
 const NODE_PROJECTS = new Set(["electron", "tauri", "node"]);
 const FORK_REFERENCE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const EXPRESSION = /\$\{\{/;
-const RETRY_ATTEMPTS = 4;
-const RETRY_PAUSE_MS = 2000;
 const MAX_POLL_FAILURES = 5;
-
-// 只读或幂等的网络操作遇到瞬时错误时重试：构建在远端照常进行，本地一次轮询失败不该让整个流程作废
-async function withRetry(task, { sleep, attempts = RETRY_ATTEMPTS }) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await task();
-    } catch (error) {
-      if (attempt >= attempts - 1 || !isTransientNetworkError(error)) throw error;
-      await sleep(RETRY_PAUSE_MS * (attempt + 1));
-    }
-  }
-}
 
 async function pathExists(path) {
   try {
@@ -49,32 +38,56 @@ function releaseVersion(tag, commit) {
   return tag ? tag.replace(/^[vV]/, "") : commit.slice(0, 7);
 }
 
+// 检测给出的建议命令按 npm 写成 "npm ci && cd app && npm run tauri -- build"：换成项目自己的包管理器
+function withPackageManager(command, manager) {
+  return command
+    .replace(/\bnpm ci(?=\s|&)/, manager.install)
+    .replace(/\bnpm run (\S+)( -- )?/g, (_, script, separator) => `${manager.run} ${script}${separator ? manager.separator : ""}`);
+}
+
+// 在安装目录里装好依赖、再进入子包之后执行命令（与 detect 的建议命令同一个顺序）
+function afterInstall(manager, project) {
+  const directory = project.directory ?? "";
+  const installDirectory = project.installDirectory ?? "";
+  const enter = installDirectory ? `cd ${installDirectory} && ` : "";
+  return `${enter}${manager.install} && ${directory && directory !== installDirectory ? `cd ${directory} && ` : ""}`;
+}
+
 // 按项目类型推导源码构建所需的信息；推导不出打包命令时明确要求评审人提供
-function createBuildSpec(project, { command, artifactDirectories, lockfiles }) {
+function createBuildSpec(project, { command, artifactDirectories, lockfiles, inspectedFiles }) {
   const directory = project.directory ?? "";
   const directories = artifactDirectories?.length
     ? artifactDirectories
     : project.artifactDirectories?.length
       ? project.artifactDirectories
       : ["dist", "build", "out", "release"];
+  // 依赖在 workspace 根目录或子包里安装：只用安装目录里的锁文件和 .yarnrc.yml 判断包管理器。
+  // 旧的分析报告没有 installFiles 时退回根目录的锁文件和已读取的文件
+  const installFiles = project.installFiles ?? (lockfiles ?? []).filter((item) => !item.path.includes("/")).map((item) => item.path);
+  const manager = packageManagerCommand(installFiles, project.packageManager ?? null, {
+    berryConfig: [...installFiles, ...(inspectedFiles ?? [])].some((path) => /(?:^|\/)\.yarnrc\.yml$/.test(path))
+  });
   let buildCommand = command;
+  let scriptCommand;
   let packager;
+  let fallback;
   if (!buildCommand) {
     packager = project.suggestedPackager;
     if (project.kind === "electron") {
       if (project.suggestedBuildCommand) {
+        scriptCommand = withPackageManager(project.suggestedBuildCommand, manager);
         // CI 环境里 electron-builder 默认会把产物发布到已有的草稿 Release，没有令牌时整个构建以失败告终；
         // 脚本以打包器本身结尾时，追加参数把发布显式关掉
         buildCommand = project.directPackagerScript && packager === "electron-builder"
-          ? `${project.suggestedBuildCommand} -- --publish never`
-          : project.suggestedBuildCommand;
-      } else if (packager === "electron-forge") {
-        buildCommand = "npm ci && npx electron-forge make";
-      } else if (packager === "electron-builder") {
-        buildCommand = "npm ci && npx electron-builder --publish never";
+          ? `${scriptCommand}${manager.separator}--publish never`
+          : scriptCommand;
+      } else if (packager === "electron-forge" || packager === "electron-builder") {
+        // 不设置工作目录，命令自己负责进入子包
+        fallback = packager;
+        buildCommand = `${afterInstall(manager, project)}${manager.exec} ${packager} ${packager === "electron-forge" ? "make" : "--publish never"}`;
       }
     } else if (project.kind === "tauri") {
-      buildCommand = project.suggestedBuildCommand;
+      buildCommand = withPackageManager(project.suggestedBuildCommand, manager);
     }
   }
   if (!buildCommand) {
@@ -83,29 +96,23 @@ function createBuildSpec(project, { command, artifactDirectories, lockfiles }) {
   if ([buildCommand, directory, ...directories].some((value) => EXPRESSION.test(value))) {
     throw new Error("The build command, working directory, and artifact directories must not contain GitHub Actions expressions.");
   }
-  const hasLockfile = (name) => lockfiles?.some((item) => item.path === name);
+  const needsNode = NODE_PROJECTS.has(project.kind) || /\b(?:npm|npx|yarn|pnpm|bun|node)\b/.test(buildCommand);
   return {
     strategy: BUILD_STRATEGIES.has(project.strategy) ? project.strategy : "custom",
     command: buildCommand,
     artifactDirectories: directories,
     ...(directory ? { directory } : {}),
     ...(packager ? { packager } : {}),
-    ...macBuildSpec(project, buildCommand, directories, command),
-    needsNode: NODE_PROJECTS.has(project.kind) || /\b(?:npm|npx|yarn|pnpm|node)\b/.test(buildCommand),
-    nodeCache: hasLockfile("package-lock.json") || hasLockfile("npm-shrinkwrap.json")
-      ? "npm"
-      : hasLockfile("yarn.lock")
-        ? "yarn"
-        : hasLockfile("pnpm-lock.yaml")
-          ? "pnpm"
-          : null,
+    ...(needsNode ? { packageManager: { tool: manager.tool, version: manager.version, berry: manager.berry } } : {}),
+    ...macBuildSpec(project, buildCommand, { scriptCommand, fallback, separator: manager.separator, directories, userCommand: command }),
+    needsNode,
     tauri: project.kind === "tauri"
   };
 }
 
 // macOS 目标名为 universal，而 GitHub 的 macOS runner 是 arm64：照默认配置构建只会得到 arm64 产物。
 // 能确定打包器时显式要求 universal 构建；自定义命令无法判断，交给收集脚本按文件名核对架构
-function macBuildSpec(project, buildCommand, directories, userCommand) {
+function macBuildSpec(project, buildCommand, { scriptCommand, fallback, separator, directories, userCommand }) {
   if (userCommand) return {};
   if (project.kind === "tauri") {
     // --target 会把产物移到按三元组命名的目录下
@@ -116,12 +123,11 @@ function macBuildSpec(project, buildCommand, directories, userCommand) {
     };
   }
   if (project.kind !== "electron") return {};
-  if (buildCommand === "npm ci && npx electron-builder --publish never") return { macCommand: `${buildCommand} --universal` };
-  if (buildCommand === "npm ci && npx electron-forge make") return { macCommand: `${buildCommand} --arch universal` };
-  if (project.directPackagerScript && buildCommand.startsWith(project.suggestedBuildCommand)) {
-    // npm 只把第一个 -- 之后的参数传给脚本，所以这里不再重复
-    const separator = buildCommand.includes(" -- ") ? " " : " -- ";
-    return { macCommand: `${buildCommand}${separator}${project.suggestedPackager === "electron-forge" ? "--arch universal" : "--universal"}` };
+  const universal = project.suggestedPackager === "electron-forge" ? "--arch universal" : "--universal";
+  if (fallback || (project.directPackagerScript && scriptCommand && buildCommand.startsWith(scriptCommand))) {
+    // 已经为 --publish never 分隔过一次的话，universal 参数跟在它后面即可
+    const glue = buildCommand === scriptCommand ? separator : " ";
+    return { macCommand: `${buildCommand}${glue}${universal}` };
   }
   return {};
 }
@@ -148,7 +154,12 @@ export function createPackPlan(report, { source = "auto", command, artifactDirec
         ? `upstream ${asset.name} has no SHA-256 digest`
         : `no upstream installer for this platform (${target?.reason ?? "target not assessed"})`;
     if (source === "release") throw new Error(`Cannot reuse an upstream installer for ${platform}: ${missing}. Use --source auto to build it instead.`);
-    build ??= createBuildSpec(project, { command, artifactDirectories, lockfiles: report.analysis.dependencies?.lockfiles });
+    build ??= createBuildSpec(project, {
+      command,
+      artifactDirectories,
+      lockfiles: report.analysis.dependencies?.lockfiles,
+      inspectedFiles: report.analysis.inspectedFiles
+    });
     return { platform, origin: "build", reason: missing };
   });
   return {
@@ -276,7 +287,12 @@ async function download(args, label, { run, downloadTimeoutMs }) {
   }
 }
 
-async function collectBuilds({ fork, runId, targets, destination, run, sleep, progress, downloadTimeoutMs }) {
+// 分块下载和 gh 的下载走同一套重试：瞬时网络错误（包括 curl 报告的那些）清空目录后再来
+function isTransientDownloadError(error) {
+  return error.transient === true || isTransientNetworkError(error);
+}
+
+async function collectBuilds({ fork, runId, targets, destination, run, curl, token, connections, sleep, progress, warnings, downloadTimeoutMs }) {
   const runUrl = `https://github.com/${fork}/actions/runs/${runId}`;
   const { jobs } = await withRetry(() => ghJson(["run", "view", String(runId), "--repo", fork, "--json", "jobs"], { run }), { sleep });
   const failed = targets.filter((target) => jobs.find((job) => job.name === packJobName(target.platform))?.conclusion !== "success");
@@ -292,11 +308,29 @@ async function collectBuilds({ fork, runId, targets, destination, run, sleep, pr
   progress(`Downloading build artifacts for ${targets.map((target) => target.platform).join(", ")}`);
   for (const target of targets) {
     const directory = join(destination, target.platform);
-    // gh 不会覆盖已有文件，所以每次重试都从空目录开始
+    const name = packArtifactName(target.platform);
+    // 每次重试都从空目录开始：gh 不会覆盖已有文件
     await withRetry(async () => {
       await rm(directory, { recursive: true, force: true });
-      await download(["run", "download", String(runId), "--repo", fork, "--name", packArtifactName(target.platform), "--dir", directory], packArtifactName(target.platform), { run, downloadTimeoutMs });
-    }, { sleep });
+      if (token) {
+        // 优先并行分块下载（单个连接被限速很严），内容与 GitHub 的摘要比对后才解压；
+        // 这台机器用不了这个方式时退回 gh 的单连接下载
+        try {
+          await downloadBuildArtifact({ repository: fork, runId, name, directory, token, connections, run, curl, sleep, timeoutMs: downloadTimeoutMs });
+          return;
+        } catch (error) {
+          if (error instanceof ArtifactDigestMismatchError) {
+            warnings.push(`The parallel download of ${name} did not match the SHA-256 digest GitHub publishes for it. It was downloaded again with the GitHub CLI.`);
+          } else if (error instanceof UnsupportedDownloadError) {
+            progress(`Downloading ${name} with the GitHub CLI instead: ${error.message}`);
+          } else {
+            throw error;
+          }
+          await rm(directory, { recursive: true, force: true });
+        }
+      }
+      await download(["run", "download", String(runId), "--repo", fork, "--name", name, "--dir", directory], name, { run, downloadTimeoutMs });
+    }, { sleep, isTransient: isTransientDownloadError });
   }
 }
 
@@ -348,7 +382,7 @@ async function downloadWithGh({ repository, tag, asset, platform, directory, run
 }
 
 async function runRemoteBuild(context) {
-  const { report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings, progress, downloadTimeoutMs } = context;
+  const { report, plan, buildTargets, fork, keepBranch, scratch, run, curl, token, connections, sleep, clock, warnings, progress, downloadTimeoutMs } = context;
   const forkName = await resolveFork(report.source.url, fork, run, sleep);
   await ensureForkReady(forkName, run, sleep);
   progress(`Building in fork ${forkName}`);
@@ -357,7 +391,7 @@ async function runRemoteBuild(context) {
   try {
     const head = await pushWorkflow({ fork: forkName, baseTree: report.source.treeSha, parent: report.source.commitSha, workflow: plan.build.workflow, branch, run });
     const runId = await waitForRun({ ...context, fork: forkName, branch, head });
-    await collectBuilds({ fork: forkName, runId, targets: buildTargets, destination: scratch, run, sleep, progress, downloadTimeoutMs });
+    await collectBuilds({ fork: forkName, runId, targets: buildTargets, destination: scratch, run, curl, token, connections, sleep, progress, warnings, downloadTimeoutMs });
   } finally {
     if (!keepBranch) {
       try {
@@ -374,6 +408,8 @@ export async function packRepository(url, {
   token,
   timeoutMs,
   downloadTimeoutMs,
+  connections = DEFAULT_DOWNLOAD_CONNECTIONS,
+  curl = runCurl,
   source = "auto",
   command,
   artifactDirectories,
@@ -390,7 +426,10 @@ export async function packRepository(url, {
   pollMs = 15_000,
   startupGraceMs = 120_000
 } = {}) {
-  const report = await analyzeRepository(url, { fetch, token: token ?? await ghLoginToken(run), timeoutMs });
+  if (!Number.isInteger(connections) || connections < 1 || connections > 32) throw new Error("connections must be an integer between 1 and 32.");
+  // 没有 --token 时复用 GitHub CLI 的登录：分析请求与解析产物的下载地址都用它，令牌只留在进程内存里
+  const login = token ?? await ghLoginToken(run);
+  const report = await analyzeRepository(url, { fetch, token: login, timeoutMs });
   const plan = createPackPlan(report, { source, command, artifactDirectories, targets });
   const buildTargets = plan.targets.filter((target) => target.origin === "build");
   const releaseTargets = plan.targets.filter((target) => target.origin === "release");
@@ -422,7 +461,7 @@ export async function packRepository(url, {
   try {
     // 源码构建在 GitHub Actions 上异步进行，等待期间同时下载可复用的上游安装包
     const buildTask = buildTargets.length
-      ? runRemoteBuild({ report, plan, buildTargets, fork, keepBranch, scratch, run, sleep, clock, warnings, progress, downloadTimeoutMs, timeoutMinutes, startupGraceMs, pollMs })
+      ? runRemoteBuild({ report, plan, buildTargets, fork, keepBranch, scratch, run, curl, token: login, connections, sleep, clock, warnings, progress, downloadTimeoutMs, timeoutMinutes, startupGraceMs, pollMs })
       : null;
     buildTask?.catch(() => {});
     const useGh = releaseTargets.length > 0 && await ghInstalled(run);
@@ -504,7 +543,11 @@ export function formatPackPlan(plan, format = "text") {
     const command = target.platform === "macos-universal" ? plan.build.macCommand ?? plan.build.command : plan.build.command;
     lines.push(`  ${target.platform.padEnd(16)} build     ${command}${target.reason ? `  [${target.reason}]` : ""}`);
   }
-  if (plan.build) lines.push(`Build strategy: ${plan.build.strategy}; artifact directories: ${plan.build.artifactDirectories.join(", ")}`);
+  if (plan.build) {
+    const { packageManager } = plan.build;
+    const manager = packageManager ? `; package manager: ${packageManager.tool}${packageManager.version ? ` ${packageManager.version}` : ""}` : "";
+    lines.push(`Build strategy: ${plan.build.strategy}${manager}; artifact directories: ${plan.build.artifactDirectories.join(", ")}`);
+  }
   return lines.join("\n");
 }
 

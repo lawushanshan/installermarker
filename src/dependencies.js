@@ -10,6 +10,8 @@ const LOCKFILES = [
   { path: "npm-shrinkwrap.json", kind: "npm-shrinkwrap", ecosystem: "npm", manifests: ["package.json"] },
   { path: "yarn.lock", kind: "yarn-lock", ecosystem: "npm", manifests: ["package.json"] },
   { path: "pnpm-lock.yaml", kind: "pnpm-lock", ecosystem: "npm", manifests: ["package.json"] },
+  { path: "bun.lock", kind: "bun-lock", ecosystem: "npm", manifests: ["package.json"] },
+  { path: "bun.lockb", kind: "bun-lock", ecosystem: "npm", manifests: ["package.json"] },
   { path: "go.sum", kind: "go-sum", ecosystem: "go", manifests: ["go.mod"] },
   { path: "Cargo.lock", kind: "cargo-lock", ecosystem: "cargo", manifests: ["Cargo.toml"] },
   { path: "requirements.lock", kind: "pip-requirements-lock", ecosystem: "pip", manifests: ["requirements.txt"] },

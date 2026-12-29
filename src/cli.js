@@ -181,6 +181,14 @@ function readDownloadTimeoutMs(value) {
   return parsed;
 }
 
+// 并行下载构建产物用的连接数。产物存储对每个连接单独限速，连接多速度快，占用的带宽也多
+function readDownloadConnections(value) {
+  if (value === undefined || value === "") return undefined;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 32) throw new Error("INSTALLERMARKER_DOWNLOAD_CONNECTIONS must be an integer between 1 and 32.");
+  return parsed;
+}
+
 function optionIsSet(options, field) {
   return typeof options[field] === "boolean" ? options[field] : options[field] !== undefined;
 }
@@ -224,7 +232,8 @@ export function parseArguments(argumentsList) {
     yes: false,
     token: ["inspect", "pack"].includes(command) ? process.env.GITHUB_TOKEN : undefined,
     timeoutMs: ["inspect", "pack"].includes(command) ? readTimeoutMs(process.env.INSTALLERMARKER_TIMEOUT_MS) : undefined,
-    downloadTimeoutMs: ["materialize", "pack"].includes(command) ? readDownloadTimeoutMs(process.env.INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS) : undefined
+    downloadTimeoutMs: ["materialize", "pack"].includes(command) ? readDownloadTimeoutMs(process.env.INSTALLERMARKER_DOWNLOAD_TIMEOUT_MS) : undefined,
+    downloadConnections: command === "pack" ? readDownloadConnections(process.env.INSTALLERMARKER_DOWNLOAD_CONNECTIONS) : undefined
   };
 
   const valueAfter = (index, option) => {
@@ -401,6 +410,9 @@ Pack options:
   --timeout-minutes <n> Wait limit for the GitHub Actions build (default: 60)
   --dry-run            Print the plan and the generated workflow without building or writing
   Building a platform requires the GitHub CLI (gh) to be installed and logged in.
+  Build artifacts are downloaded in parallel ranges and checked against GitHub's
+  SHA-256 digest; the GitHub CLI download is the fallback.
+  INSTALLERMARKER_DOWNLOAD_CONNECTIONS  Parallel connections per artifact (default: 8)
 
 Publish options:
   --repo <owner/repo>  Repository that receives the release; it must be able to see the built commit
